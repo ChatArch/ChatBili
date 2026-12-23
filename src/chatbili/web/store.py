@@ -571,3 +571,15 @@ class Store:
     def pending_pick_count(self, user: str) -> int:
         row = self._one("SELECT COUNT(*) AS n FROM pick_items WHERE user=? AND status='pending'", user)
         return int(row["n"] if row else 0)
+
+    def known_users(self) -> list[str]:
+        rows = self._all(
+            "SELECT DISTINCT user FROM ("
+            "SELECT user FROM follows UNION "
+            "SELECT user FROM saved UNION "
+            "SELECT user FROM pick_lists UNION "
+            "SELECT user FROM visits UNION "
+            "SELECT user FROM topics UNION "
+            "SELECT user FROM drafts) ORDER BY user"
+        )
+        return [r["user"] for r in rows if r["user"]]

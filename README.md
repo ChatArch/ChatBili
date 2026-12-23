@@ -65,7 +65,8 @@ chatlogin users bootstrap <用户名> --instance ChatBili --home ~/.chatarch/cha
 chatbili serve
 ```
 
-- **首页**：继续看、关注的 UP 主、自己挑的视频、自己的投稿；可按主题、关键词和是否看完筛选。
+- **首页**：继续看、关注的 UP 主（支持横向 UP 主标签页与按 UP 主 / 全部混合切换）、自己挑的视频、自己的投稿；可按主题、关键词和是否看完筛选。
+- **休闲专栏**：管理个人推荐 / 每日临时候选清单，支持批量导入 BV 号、链接、Markdown 表格或 JSON，卡片直显可复制 BV 号，点「我想看」自动加入「我挑的视频」、点「取消」即可筛选，并支持导出与清理临时清单。
 - **动态**：关注的 UP 主有新投稿时记一条，并显示未读数；可以同时写进 ChatEvent。
 - **我的主页**：自己的 B 站投稿和预览稿、挑过的视频、观看记录，可恢复的“不感兴趣”；在设置里填 UID 绑定自己的 B 站账号。
 - **主题**：用关键词定义感兴趣的内容，也可以屏蔽关键词。
@@ -73,6 +74,16 @@ chatbili serve
 - **投稿**：预览稿只有作者能看；发布仍在 B 站投稿页完成。
 
 UP 主的列表每 3 小时更新一次。B 站限制读取时会暂停，20 分钟后再试。
+
+### 休闲候选清单 CLI
+
+```bash
+chatbili leisure lists                                        # 查看当前用户的候选清单
+chatbili leisure create "午休历史解说" --id 20261224-lunch      # 新建临时候选清单
+chatbili leisure import 20261224-lunch catalog.json --min-minutes 15 --max-minutes 45 --json
+chatbili leisure export 20261224-lunch --status picked --format text
+chatbili leisure delete 20261224-lunch                        # 删除临时清单（保留已选入「我挑的视频」）
+```
 
 | 变量 | 用途 | 默认值 |
 | --- | --- | --- |

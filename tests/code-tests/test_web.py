@@ -416,3 +416,25 @@ def test_leisure_candidate_lists_are_private_and_sync_saved(app, monkeypatch):
     a.put(f"/api/leisure/lists/{l2}/items/{A}", json={"status": "picked"})
     a.put(f"/api/leisure/lists/{l2}/items/{A}", json={"status": "dismissed"})
     assert a.get("/api/home").json()["saved"] == []
+
+
+def test_leisure_batch_import_and_export_endpoints(app, monkeypatch):
+    monkeypatch.setattr(server, "fetch_video", lambda target: replace(info(target.video_id), duration=1200 if target.video_id == A else 300))
+    a, b = client(app, "a"), client(app, "b")
+    list_id = a.post("/api/leisure/lists", json={"title": "批量测试"}).json()["id"]
+
+    res = a.post(f"/api/leisure/lists/{list_id}/items/batch", json={
+        "raw": f"{A} | 雍正王朝 | 20分钟精讲\nhttps://www.bilibili.com/video/{B} | 短视频 | 5分钟",
+        "min_minutes": 15,
+        "max_minutes": 45,
+    })
+    assert res.status_code == 200
+    body = res.json()
+    assert [x["bvid"] for x in body["added"]] == [A]
+    assert [x["bvid"] for x in body["skipped"]] == [B]
+
+    exp = a.get(f"/api/leisure/lists/{list_id}/export?status=pending")
+    assert exp.status_code == 200
+    assert exp.json()["items"][0]["bvid"] == A
+    assert exp.json()["items"][0]["tag"] == "雍正王朝"
+    assert b.get(f"/api/leisure/lists/{list_id}/export").status_code == 404

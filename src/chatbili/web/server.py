@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from chatbili import __version__
 from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
 from chatbili.info import BiliInfoError, fetch_video, parse_uploader
+from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
 from chatbili.web.store import Store
 from chatbili.web.worker import Worker
 
@@ -109,6 +110,14 @@ class PickItemInput(BaseModel):
     target: str = Field(min_length=1, max_length=2000)
     tag: str = Field(default="", max_length=40)
     note: str = Field(default="", max_length=240)
+
+
+class PickBatchInput(BaseModel):
+    raw: str = Field(default="", max_length=100_000)
+    items: list[PickItemInput] = Field(default_factory=list, max_length=200)
+    default_tag: str = Field(default="", max_length=40)
+    min_minutes: float | None = Field(default=None, ge=0, le=600)
+    max_minutes: float | None = Field(default=None, ge=0, le=600)
 
 
 class PickStatusInput(BaseModel):
@@ -476,6 +485,42 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             bvid = info.bvid
         store.add_pick_item(user, list_id, bvid, tag=body.tag.strip(), note=body.note.strip())
         return {"bvid": bvid}
+
+    @app.post("/api/leisure/lists/{list_id}/items/batch")
+    def leisure_batch_items(list_id: PickListId, body: PickBatchInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        entries: list[BatchEntry] = []
+        if body.items:
+            entries.extend(
+                BatchEntry(
+                    target=item.target.strip(),
+                    tag=(item.tag or body.default_tag).strip()[:40],
+                    note=item.note.strip()[:240],
+                )
+                for item in body.items
+            )
+        if body.raw.strip():
+            entries.extend(parse_batch_entries(body.raw, default_tag=body.default_tag.strip()))
+        if not entries:
+            raise HTTPException(400, "没有识别到任何 BV 号或视频链接。")
+        if len(entries) > 200:
+            raise HTTPException(400, "单次批量导入最多支持 200 条视频。")
+        min_sec = int(body.min_minutes * 60) if body.min_minutes is not None else None
+        max_sec = int(body.max_minutes * 60) if body.max_minutes is not None else None
+        result = import_batch(
+            store, user, list_id, entries,
+            fetcher=fetch_video, min_duration=min_sec, max_duration=max_sec, pause=0.2,
+        )
+        return result.to_dict()
+
+    @app.get("/api/leisure/lists/{list_id}/export")
+    def leisure_export_list(
+        list_id: PickListId,
+        user: Reader,
+        status: Literal["all", "pending", "picked", "dismissed"] = "all",
+    ) -> dict:
+        pick_list_or_404(user, list_id)
+        return export_list(store, user, list_id, status=status)
 
     @app.put("/api/leisure/lists/{list_id}/items/{bvid}")
     def leisure_set_status(list_id: PickListId, bvid: Bvid, body: PickStatusInput, user: Writer) -> dict:

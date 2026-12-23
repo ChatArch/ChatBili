@@ -297,7 +297,12 @@ function pickCard(listId, item, onStatus, onRemove) {
     el('a', { class: 'title', href: link }, item.title),
     el('div', { class: 'meta' },
       el('span', { class: 'muted' }, `${item.owner_name || 'B 站 UP 主'}${item.published ? ` · ${day(item.published)}` : ''}`),
-      el('a', { class: 'muted link', href: `https://www.bilibili.com/video/${item.bvid}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')),
+      el('span', { class: 'bvid-wrap' },
+        el('button', {
+          type: 'button', class: 'bvid-chip', title: '点击复制 BV 号',
+          onclick: async () => { try { await navigator.clipboard.writeText(item.bvid); toast(`已复制 ${item.bvid}`); } catch { toast(item.bvid); } },
+        }, item.bvid),
+        el('a', { class: 'muted link', href: `https://www.bilibili.com/video/${item.bvid}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗'))),
     item.note && el('div', { class: 'pick-note' }, item.note),
     el('div', { class: 'pick-actions' }, ...actions));
 }
@@ -353,7 +358,19 @@ async function leisurePage(id) {
           el('span', { class: 'muted' }, `待筛选 ${c.pending} · 已选想看 ${c.picked} · 已取消 ${c.dismissed} · 共 ${c.total}`)),
         active.subtitle && el('div', { class: 'muted', style: 'margin-top:4px' }, active.subtitle)),
       el('div', { class: 'row' },
-        el('button', { type: 'button', onclick: () => { leisureState.showAdd = !leisureState.showAdd; draw(); } }, leisureState.showAdd ? '收起添加' : '+ 添加候选'),
+        el('button', { type: 'button', onclick: () => { leisureState.showAdd = !leisureState.showAdd; draw(); } }, leisureState.showAdd ? '收起导入' : '+ 批量导入 BV'),
+        action('复制当前 BV', async () => {
+          const q = leisureState.text.trim().toLowerCase();
+          const cur = active.items.filter(item =>
+            (leisureState.status === 'all' || item.status === leisureState.status)
+            && (!leisureState.tag || item.tag === leisureState.tag)
+            && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note} ${item.bvid}`.toLowerCase().includes(q)));
+          if (!cur.length) { toast('当前筛选下没有可复制的视频'); return; }
+          const lines = cur.map(it => [it.bvid, it.tag, it.note || it.title].filter(Boolean).join(' | ')).join('\n');
+          await navigator.clipboard.writeText(lines);
+          toast(`已复制 ${cur.length} 条 BV 清单`);
+        }, 'plain'),
+        el('a', { class: 'button plain', href: `/api/leisure/lists/${active.id}/export?status=${encodeURIComponent(leisureState.status)}`, target: '_blank', rel: 'noopener noreferrer' }, 'JSON'),
         c.dismissed > 0 && action(`清空已取消 (${c.dismissed})`, async () => {
           await api(`/api/leisure/lists/${active.id}/dismissed`, 'DELETE');
           toast('已清空取消项');
@@ -367,13 +384,30 @@ async function leisurePage(id) {
           await load();
         }, 'plain danger')));
 
-    const addTarget = el('input', { type: 'text', placeholder: '粘贴 BV 号或视频链接', required: true });
-    const addTag = el('input', { type: 'text', placeholder: '分类标签（如：雍正王朝）', maxlength: 40, style: 'max-width:170px' });
-    const addNote = el('input', { type: 'text', placeholder: '推荐说明（可选）', maxlength: 240 });
-    const addForm = leisureState.showAdd && form(el('form', { class: 'panel inline' }, addTarget, addTag, addNote, el('button', { class: 'primary' }, '加入候选')), async () => {
-      await api(`/api/leisure/lists/${active.id}/items`, 'POST', { target: addTarget.value.trim(), tag: addTag.value.trim(), note: addNote.value.trim() });
-      addTarget.value = addNote.value = '';
-      toast('已加入候选清单');
+    const batchRaw = el('textarea', {
+      placeholder: '批量粘贴 BV 号、B 站链接、Markdown 表格或 JSON（每行支持：BV号 | 分类 | 备注）',
+      rows: 5, required: true,
+    });
+    const batchTag = el('input', { type: 'text', placeholder: '默认分类标签（可选，如：雍正王朝）', maxlength: 40 });
+    const batchMin = el('input', { type: 'number', min: 0, max: 600, step: 1, placeholder: '最小时长(分)', style: 'max-width:130px' });
+    const batchMax = el('input', { type: 'number', min: 0, max: 600, step: 1, placeholder: '最大时长(分)', style: 'max-width:130px' });
+    const batchStatus = el('span', { class: 'muted', role: 'status' });
+    const addForm = leisureState.showAdd && form(el('form', { class: 'panel batch-form' },
+      el('div', { class: 'muted', style: 'margin-bottom:8px' }, '支持单条或一次粘贴多条：纯 BV 号 / 视频链接 / 「BV号 | 主题 | 备注」 / Markdown 表格 / JSON，自动去重并补全封面与时长。'),
+      batchRaw,
+      el('div', { class: 'row', style: 'margin-top:10px' }, batchTag, batchMin, batchMax, el('button', { class: 'primary' }, '批量导入'), batchStatus)), async () => {
+      batchStatus.textContent = '正在读取 B 站信息并导入…';
+      const payload = {
+        raw: batchRaw.value,
+        default_tag: batchTag.value.trim(),
+        min_minutes: batchMin.value !== '' ? Number(batchMin.value) : null,
+        max_minutes: batchMax.value !== '' ? Number(batchMax.value) : null,
+      };
+      const res = await api(`/api/leisure/lists/${active.id}/items/batch`, 'POST', payload);
+      batchRaw.value = '';
+      const msg = `导入完成：新增 ${res.added.length} 条` + (res.skipped.length ? `，按时长跳过 ${res.skipped.length} 条` : '') + (res.errors.length ? `，失败 ${res.errors.length} 条` : '');
+      batchStatus.textContent = msg;
+      toast(msg);
       await load();
     });
 
@@ -428,7 +462,7 @@ async function leisurePage(id) {
       const shown = active.items.filter(item =>
         (leisureState.status === 'all' || item.status === leisureState.status)
         && (!leisureState.tag || item.tag === leisureState.tag)
-        && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note}`.toLowerCase().includes(q)));
+        && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note} ${item.bvid}`.toLowerCase().includes(q)));
       const emptyMsg = leisureState.status === 'pending'
         ? (c.total ? '当前清单已全部筛选完！可以切换到「已选想看」开看，或删除此临时清单。' : '清单里还没有候选视频。')
         : leisureState.status === 'picked'
