@@ -1,0 +1,489 @@
+"""FastAPI application. All pages and data need a ChatLogin account."""
+
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import unquote
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Path as PathParam
+from starlette.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field
+
+from chatbili import __version__
+from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
+from chatbili.info import BiliInfoError, fetch_video, parse_uploader
+from chatbili.web.store import Store
+from chatbili.web.worker import Worker
+
+STATIC = resources.files("chatbili.web") / "static"
+Bvid = Annotated[str, PathParam(pattern=r"^BV[0-9A-Za-z]{10}$")]
+Page = Annotated[int, PathParam(ge=1)]
+DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
+VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
+COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+MAX_COVER = 10 * 1024**2
+
+
+@dataclass(frozen=True)
+class Settings:
+    home: Path
+    origin: str
+    login_instance: str = "ChatBili"
+    quota_gb: float = 50
+    event_command: str | None = None
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        env = os.environ
+        return cls(
+            home=Path(env.get("CHATBILI_HOME") or "~/.chatarch/chatbili").expanduser(),
+            origin=env.get("CHATBILI_PUBLIC_ORIGIN") or "http://127.0.0.1:18097",
+            login_instance=env.get("CHATBILI_LOGIN_INSTANCE") or "ChatBili",
+            quota_gb=float(env.get("CHATBILI_USER_QUOTA_GB") or 50),
+            event_command=env.get("CHATBILI_CHATEVENT_COMMAND") or None,
+        )
+
+
+class VideoInput(BaseModel):
+    target: str = Field(min_length=1, max_length=2000)
+
+
+class FollowInput(BaseModel):
+    uploader: str = Field(min_length=1, max_length=500)
+    mine: bool = False
+
+
+class TopicInput(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    words: str = Field(default="", max_length=500)
+    hide: bool = False
+
+
+def matches(video: dict, words: list[str]) -> bool:
+    """True when any word occurs in the title, description, uploader name, or part titles."""
+    text = "\n".join([video["title"], video["description"] or "", video["owner_name"] or "",
+                      *(p["title"] for p in video["parts"])]).casefold()
+    return any(word.casefold() in text for word in words)
+
+
+class ProgressInput(BaseModel):
+    position: float = Field(ge=0, allow_inf_nan=False)
+    done: bool = False
+
+
+class DraftInput(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=2000)
+    tags: str = Field(default="", max_length=300)
+
+
+def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True) -> FastAPI:
+    settings = settings or Settings.from_env()
+    settings.home.mkdir(parents=True, exist_ok=True)
+    store = Store(settings.home / "chatbili.sqlite3")
+    worker = Worker(store, settings.home / "cache", settings.event_command)
+    drafts_dir = settings.home / "drafts"
+    quota = int(settings.quota_gb * 1024**3)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if start_worker:
+            worker.start()
+        yield
+        worker.stop()
+
+    app = FastAPI(title="ChatBili", version=__version__, docs_url=None, redoc_url=None,
+                  openapi_url=None, lifespan=lifespan)
+    app.state.store, app.state.worker = store, worker
+    if auth is None:
+        from chatlogin.managed_web import create_managed_auth
+        from chatlogin.ui import LoginUI
+
+        auth = create_managed_auth(
+            instance=settings.login_instance, origin=settings.origin, home=settings.home / "accounts",
+            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal"),
+            allow_insecure_loopback=settings.origin.startswith(("http://127.0.0.1", "http://localhost")))
+    app.include_router(auth.router)
+
+    async def reader(request: Request) -> str:
+        return (await auth.current_user(request)).user_id
+
+    async def writer(request: Request) -> str:
+        return (await auth.csrf_user(request)).user_id
+
+    Reader = Annotated[str, Depends(reader)]
+    Writer = Annotated[str, Depends(writer)]
+
+    def video_or_404(bvid: str, page: int = 1) -> dict:
+        video = store.video(bvid)
+        if video is None or page > len(video["parts"]):
+            raise HTTPException(404, "没有这个视频")
+        return video
+
+    def cards(user: str, videos: list[dict]) -> list[dict]:
+        progress: dict[str, list[dict]] = {}
+        for row in store.progress(user):
+            progress.setdefault(row["bvid"], []).append(row)
+        cached = {row["bvid"] for row in store.caches(user) if row["status"] == "ready"}
+        topics = [t for t in store.topics(user) if not t["hide"]]
+        result = []
+        for video in videos:
+            rows = progress.get(video["bvid"], [])
+            latest = rows[0] if rows else None
+            result.append({
+                **{k: video[k] for k in ("bvid", "title", "cover", "duration", "published", "owner_id", "owner_name")},
+                "part_count": len(video["parts"]), "cached": video["bvid"] in cached,
+                "topics": [t["id"] for t in topics if matches(video, t["words"])],
+                "done": len([r for r in rows if r["done"]]) >= len(video["parts"]),
+                "resume": {"page": latest["page"], "position": latest["position"]} if latest else None})
+        return result
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index(request: Request) -> Response:
+        try:
+            await auth.current_user(request)
+        except HTTPException:
+            return RedirectResponse("/auth/?next=/", status_code=303)
+        return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+
+    @app.get("/static/{name:path}")
+    def static(name: str) -> Response:
+        allowed = {f.name: f for f in STATIC.iterdir() if f.is_file()}
+        allowed |= {f"vendor/{f.name}": f for f in (STATIC / "vendor").iterdir() if f.is_file()}
+        if name not in allowed:
+            raise HTTPException(404)
+        media = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return Response(allowed[name].read_bytes(), media_type=media, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"ok": True, "version": __version__}
+
+    @app.get("/api/home")
+    def home(user: Reader) -> dict:
+        follows = store.follows(user)
+        hidden = [w for t in store.topics(user) if t["hide"] for w in t["words"]]
+        feed = store.feed(user, mine=False)
+        shown = [v for v in feed if not matches(v, hidden)]
+        started = []
+        for bvid in dict.fromkeys(r["bvid"] for r in store.progress(user)):
+            if video := store.video(bvid):
+                started.append(video)
+        return {
+            "continue": [c for c in cards(user, started) if not c["done"]][:8],
+            "saved": cards(user, store.saved(user)),
+            "following": cards(user, shown),
+            "hidden_count": len(feed) - len(shown),
+            "topics": store.topics(user),
+            "mine": cards(user, store.feed(user, mine=True)),
+            "refresh_error": next((f["error"] for f in follows if f["error"]), None),
+            "refreshing": bool(worker.refreshing() & {f["id"] for f in follows}),
+        }
+
+    @app.get("/api/me")
+    def me(user: Reader) -> dict:
+        follows, busy = store.follows(user), worker.refreshing()
+        history = store.history(user)
+        return {
+            "accounts": [{"id": f["id"], "name": f["name"], "error": f["error"], "refreshing": f["id"] in busy}
+                         for f in follows if f["mine"]],
+            "following": sum(not f["mine"] for f in follows),
+            "cached": sum(r["status"] == "ready" for r in store.caches(user)),
+            "used": store.usage(user), "quota": quota,
+            "uploads": cards(user, store.feed(user, mine=True)),
+            "drafts": [draft_view(row) for row in store.drafts(user)],
+            "saved": cards(user, store.saved(user)),
+            "history": [{**card, "last_page": h["page"], "last_at": h["at"]}
+                        for card, h in zip(cards(user, [h["video"] for h in history]), history)],
+            "dismissed": cards(user, store.dismissed(user)),
+        }
+
+    @app.post("/api/videos")
+    def add_video(body: VideoInput, user: Writer) -> dict:
+        try:
+            target = parse_target(body.target)
+            info = fetch_video(target)
+        except ValueError as exc:
+            raise HTTPException(400, "没有认出视频，请粘贴 BV 号、av 号或视频链接。") from exc
+        except (BiliInfoError, BiliDownloadError) as exc:
+            raise HTTPException(502, str(exc)) from exc
+        store.put_video(info)
+        store.save(user, info.bvid)
+        return {"bvid": info.bvid, "page": min(target.page or 1, len(info.parts))}
+
+    @app.get("/api/videos/{bvid}")
+    def video_detail(bvid: Bvid, user: Reader) -> dict:
+        if store.video(bvid) is None:
+            try:
+                store.put_video(fetch_video(VideoTarget(bvid)))
+            except BiliInfoError as exc:
+                raise HTTPException(502, str(exc)) from exc
+        video = video_or_404(bvid)
+        follow = next((f for f in store.follows(user) if f["id"] == video["owner_id"]), None)
+        return {**video, "saved": store.is_saved(user, bvid), "followed": follow is not None,
+                "progress": store.progress(user, bvid),
+                "caches": [cache_view(row) for row in store.caches(user, bvid)]}
+
+    @app.put("/api/videos/{bvid}/saved")
+    def save_video(bvid: Bvid, user: Writer) -> dict:
+        video_or_404(bvid)
+        store.save(user, bvid)
+        return {"ok": True}
+
+    @app.delete("/api/videos/{bvid}/saved")
+    def unsave_video(bvid: Bvid, user: Writer) -> dict:
+        store.unsave(user, bvid)
+        return {"ok": True}
+
+    @app.put("/api/videos/{bvid}/{page}/progress")
+    def set_progress(bvid: Bvid, page: Page, body: ProgressInput, user: Writer) -> dict:
+        video_or_404(bvid, page)
+        store.set_progress(user, bvid, page, body.position, body.done)
+        return {"ok": True}
+
+    @app.put("/api/videos/{bvid}/{page}/visit")
+    def visit(bvid: Bvid, page: Page, user: Writer) -> dict:
+        video_or_404(bvid, page)
+        store.visit(user, bvid, page)
+        return {"ok": True}
+
+    @app.delete("/api/videos/{bvid}/history")
+    def forget(bvid: Bvid, user: Writer) -> dict:
+        store.forget(user, bvid)
+        return {"ok": True}
+
+    @app.put("/api/videos/{bvid}/dismissed")
+    def dismiss(bvid: Bvid, user: Writer) -> dict:
+        store.dismiss(user, bvid, True)
+        return {"ok": True}
+
+    @app.delete("/api/videos/{bvid}/dismissed")
+    def undismiss(bvid: Bvid, user: Writer) -> dict:
+        store.dismiss(user, bvid, False)
+        return {"ok": True}
+
+    # news -----------------------------------------------------------------------
+    @app.get("/api/news")
+    def news(user: Reader) -> list[dict]:
+        items = store.news(user)
+        return [{**card, "found": n["found"], "unread": n["unread"]}
+                for card, n in zip(cards(user, [n["video"] for n in items]), items)]
+
+    @app.put("/api/news/seen")
+    def see_news(user: Writer) -> dict:
+        store.see_news(user)
+        return {"ok": True}
+
+    # topics ---------------------------------------------------------------------
+    @app.get("/api/topics")
+    def topics(user: Reader) -> list[dict]:
+        return store.topics(user)
+
+    @app.post("/api/topics")
+    def add_topic(body: TopicInput, user: Writer) -> dict:
+        name = body.name.strip()
+        words = list(dict.fromkeys(w.strip() for w in re.split(r"[,，、\n]", body.words) if w.strip()))
+        if not name:
+            raise HTTPException(400, "请填写名称")
+        return {"id": store.add_topic(user, name, words or [name], body.hide)}
+
+    @app.delete("/api/topics/{topic_id}")
+    def delete_topic(topic_id: int, user: Writer) -> dict:
+        store.delete_topic(user, topic_id)
+        return {"ok": True}
+
+    # following ------------------------------------------------------------------
+    @app.get("/api/follows")
+    def follows(user: Reader) -> list[dict]:
+        busy = worker.refreshing()
+        return [{**f, "refreshing": f["id"] in busy} for f in store.follows(user)]
+
+    @app.post("/api/follows")
+    def add_follow(body: FollowInput, user: Writer) -> dict:
+        try:
+            uploader = parse_uploader(body.uploader)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        store.follow(user, uploader, body.mine)
+        worker.refresh([uploader])
+        return {"id": uploader}
+
+    @app.delete("/api/follows/{uploader}")
+    def remove_follow(uploader: int, user: Writer) -> dict:
+        store.unfollow(user, uploader)
+        return {"ok": True}
+
+    @app.post("/api/refresh")
+    def refresh(user: Writer) -> dict:
+        worker.refresh([f["id"] for f in store.follows(user) if time.time() - f["checked"] > 60])
+        return {"ok": True}
+
+    # server cache -----------------------------------------------------------------
+    def cache_view(row: dict) -> dict:
+        view = {k: row.get(k) for k in ("bvid", "page", "status", "size", "height", "error", "title", "cover", "owner_name")}
+        view["has_danmaku"] = bool(row.get("danmaku"))
+        return view
+
+    @app.get("/api/cache")
+    def cache_list(user: Reader) -> dict:
+        return {"items": [cache_view(r) for r in store.caches(user)], "used": store.usage(user), "quota": quota}
+
+    @app.post("/api/cache/{bvid}/{page}")
+    def cache_add(bvid: Bvid, page: Page, user: Writer) -> dict:
+        video_or_404(bvid, page)
+        if store.usage(user) >= quota:
+            raise HTTPException(409, "缓存空间已用完，请先删除一些缓存。")
+        if store.request_cache(user, bvid, page):
+            worker.wake()
+        return {"ok": True}
+
+    @app.delete("/api/cache/{bvid}/{page}")
+    def cache_remove(bvid: Bvid, page: Page, user: Writer) -> dict:
+        if store.release_cache(user, bvid, page):
+            worker.remove_files(bvid, page)
+        return {"ok": True}
+
+    def cached_file(user: str, bvid: str, page: int, field: str) -> Path:
+        row = store.user_cache(user, bvid, page)
+        path = Path(row[field]) if row and row["status"] == "ready" and row[field] else None
+        if path is None or not path.is_file():
+            raise HTTPException(404, "还没有缓存")
+        return path
+
+    @app.get("/media/{bvid}/{page}/video")
+    def media_video(bvid: Bvid, page: Page, user: Reader, download: bool = False) -> FileResponse:
+        path = cached_file(user, bvid, page, "path")
+        return FileResponse(path, media_type="video/mp4", filename=path.name if download else None,
+                            headers={"Cache-Control": "private, no-cache"})
+
+    @app.get("/media/{bvid}/{page}/danmaku.xml")
+    def media_danmaku(bvid: Bvid, page: Page, user: Reader) -> FileResponse:
+        return FileResponse(cached_file(user, bvid, page, "danmaku"), media_type="application/xml",
+                            headers={"Cache-Control": "private, no-cache"})
+
+    @app.post("/api/cache/{bvid}/{page}/danmaku")
+    def sync_danmaku(bvid: Bvid, page: Page, user: Writer) -> dict:
+        folder = cached_file(user, bvid, page, "path").parent
+        try:
+            path = download_danmaku(bvid, page, folder)
+        except BiliDownloadError as exc:
+            raise HTTPException(502, f"同步弹幕失败：{exc}"[:300]) from exc
+        if path is None:
+            raise HTTPException(404, "这个视频没有弹幕")
+        store.set_danmaku(bvid, page, str(path))
+        return {"count": path.read_text(encoding="utf-8", errors="ignore").count("<d ")}
+
+    # drafts: visible to their author only ---------------------------------------------
+    def draft_or_404(user: str, draft_id: str) -> dict:
+        draft = store.draft(user, draft_id)
+        if draft is None:
+            raise HTTPException(404, "没有这份预览稿")
+        return draft
+
+    def draft_view(row: dict) -> dict:
+        view = {k: row[k] for k in ("id", "title", "description", "tags", "video_name", "size", "created", "updated")}
+        return {**view, "has_video": bool(row["video"]),
+                "cover": f"/drafts/{row['id']}/cover?v={int(row['updated'])}" if row["cover"] else None}
+
+    async def receive(request: Request, folder: Path, kind: str, types: dict[str, str], limit: int) -> tuple[Path, str, int]:
+        """Stream a request body to disk; the file appears only when complete."""
+        name = Path(unquote(request.headers.get("x-file-name", ""))).name[:200]
+        suffix = Path(name).suffix.lower()
+        if suffix not in types:
+            raise HTTPException(415, "只支持 " + "、".join(s[1:] for s in types) + " 文件")
+        too_large = HTTPException(413, "文件太大，或存储空间不够")
+        if int(request.headers.get("content-length") or 0) > limit:
+            raise too_large
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{kind}-{secrets.token_hex(4)}{suffix}"
+        partial = target.with_suffix(".part")
+        size = 0
+        try:
+            with partial.open("wb") as out:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > limit:
+                        raise too_large
+                    await run_in_threadpool(out.write, chunk)
+            if not size:
+                raise HTTPException(400, "文件是空的")
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
+        return target, name, size
+
+    def replace_file(user: str, draft_id: str, folder: Path, new: Path, **values) -> None:
+        old = store.draft(user, draft_id)
+        if old is None:  # deleted while uploading
+            shutil.rmtree(folder, ignore_errors=True)
+            raise HTTPException(404, "没有这份预览稿")
+        field = "video" if "video" in values else "cover"
+        store.update_draft(user, draft_id, **values)
+        if old[field] and Path(old[field]) != new:
+            Path(old[field]).unlink(missing_ok=True)
+
+    @app.get("/api/drafts")
+    def draft_list(user: Reader) -> list[dict]:
+        return [draft_view(row) for row in store.drafts(user)]
+
+    @app.post("/api/drafts")
+    def draft_create(body: DraftInput, user: Writer) -> dict:
+        draft_id = secrets.token_hex(8)
+        store.create_draft(user, draft_id, body.title)
+        store.update_draft(user, draft_id, description=body.description, tags=body.tags)
+        return {"id": draft_id}
+
+    @app.get("/api/drafts/{draft_id}")
+    def draft_detail(draft_id: DraftId, user: Reader) -> dict:
+        return draft_view(draft_or_404(user, draft_id))
+
+    @app.put("/api/drafts/{draft_id}")
+    def draft_update(draft_id: DraftId, body: DraftInput, user: Writer) -> dict:
+        draft_or_404(user, draft_id)
+        store.update_draft(user, draft_id, **body.model_dump())
+        return {"ok": True}
+
+    @app.put("/api/drafts/{draft_id}/video")
+    async def draft_video(draft_id: DraftId, request: Request, user: Writer) -> dict:
+        draft = draft_or_404(user, draft_id)
+        folder = drafts_dir / draft_id
+        room = quota - store.usage(user) + draft["size"]
+        path, name, size = await receive(request, folder, "video", VIDEO_TYPES, max(room, 0))
+        replace_file(user, draft_id, folder, path, video=str(path), video_name=name, size=size)
+        return {"ok": True}
+
+    @app.put("/api/drafts/{draft_id}/cover")
+    async def draft_cover(draft_id: DraftId, request: Request, user: Writer) -> dict:
+        draft_or_404(user, draft_id)
+        folder = drafts_dir / draft_id
+        path, _, _ = await receive(request, folder, "cover", COVER_TYPES, MAX_COVER)
+        replace_file(user, draft_id, folder, path, cover=str(path))
+        return {"ok": True}
+
+    @app.delete("/api/drafts/{draft_id}")
+    def draft_delete(draft_id: DraftId, user: Writer) -> dict:
+        if store.delete_draft(user, draft_id):
+            shutil.rmtree(drafts_dir / draft_id, ignore_errors=True)
+        return {"ok": True}
+
+    @app.get("/drafts/{draft_id}/{kind}")
+    def draft_file(draft_id: DraftId, kind: str, user: Reader, download: bool = False) -> FileResponse:
+        draft = draft_or_404(user, draft_id)
+        types = {"video": VIDEO_TYPES, "cover": COVER_TYPES}.get(kind)
+        if types is None or not draft[kind] or not Path(draft[kind]).is_file():
+            raise HTTPException(404, "没有这个文件")
+        path = Path(draft[kind])
+        return FileResponse(path, media_type=types[path.suffix], filename=draft["video_name"] if download else None,
+                            headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
+
+    return app

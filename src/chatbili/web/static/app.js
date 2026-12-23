@@ -1,0 +1,458 @@
+'use strict';
+const main = document.getElementById('main');
+let csrf = '', me = {}, cleanup = [], route = 0;
+
+// ---------- helpers ----------
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key === 'class') node.className = value;
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false));
+  return node;
+}
+let toastTimer;
+function toast(text) {
+  const box = document.getElementById('toast');
+  box.textContent = text; box.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => box.classList.remove('show'), 3500);
+}
+async function api(path, method = 'GET', body) {
+  const options = { method, credentials: 'same-origin', headers: {} };
+  if (method !== 'GET') options.headers['x-csrf-token'] = csrf;
+  if (body !== undefined) { options.headers['content-type'] = 'application/json'; options.body = JSON.stringify(body); }
+  const response = await fetch(path, options);
+  if (response.status === 401) { location.href = '/auth/?next=/'; throw new Error('请重新登录'); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '操作失败，请重试');
+  return data;
+}
+// Runs a button's action once at a time and reports failures.
+function action(label, run, cls = '') {
+  const button = el('button', { type: 'button', class: cls }, label);
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await run(button); } catch (error) { toast(error.message); } finally { button.disabled = false; }
+  });
+  return button;
+}
+function form(node, run) {
+  node.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = node.querySelector('button:not([type=button])');
+    button.disabled = true;
+    try { await run(); } catch (error) { toast(error.message); } finally { button.disabled = false; }
+  });
+  return node;
+}
+const clock = s => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, r = String(s % 60).padStart(2, '0'); return h ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`; };
+const bytes = n => n >= 2 ** 30 ? `${(n / 2 ** 30).toFixed(1)} GB` : `${(n / 2 ** 20).toFixed(1)} MB`;
+const day = t => t ? new Date(t * 1000).toLocaleDateString('zh-CN') : '';
+const watchLink = (bvid, page = 1) => `#/v/${bvid}/${page}`;
+const image = src => src ? el('img', { src, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : '';
+function poll(run, delay) {
+  let live = true, timer;
+  const tick = async () => { let again = true; try { again = await run(); } catch { /* retried */ } if (live && again) timer = setTimeout(tick, delay); };
+  timer = setTimeout(tick, delay);
+  cleanup.push(() => { live = false; clearTimeout(timer); });
+}
+const sameRoute = id => id === route;
+
+// ---------- home ----------
+function card(video, onDismiss, { label = '不感兴趣', page, note } = {}) {
+  const resume = video.resume;
+  const percent = resume && video.part_count === 1 && video.duration ? Math.min(100, resume.position / video.duration * 100) : 0;
+  const bar = percent ? el('span', { class: 'bar' }) : null;
+  if (bar) bar.style.width = `${percent}%`;
+  const link = watchLink(video.bvid, page || (resume ? resume.page : 1));
+  return el('article', { class: 'card' },
+    el('a', { class: 'cover', href: link, tabindex: '-1', 'aria-hidden': 'true' }, image(video.cover),
+      (video.done || video.cached) && el('span', { class: 'badge left' }, video.done ? '已看完' : '已缓存'),
+      el('span', { class: 'badge' }, video.part_count > 1 ? `${video.part_count} 集` : clock(video.duration)), bar),
+    el('a', { class: 'title', href: link }, video.title),
+    el('div', { class: 'meta' }, el('span', { class: 'muted' }, note || `${video.owner_name} · ${day(video.published)}`),
+      onDismiss && action(label, () => onDismiss(video), 'plain')));
+}
+const section = (title, videos, empty, extra, onDismiss) => el('section', {}, el('div', { class: 'head' }, el('h2', {}, title), extra),
+  videos.length ? el('div', { class: 'grid' }, videos.map(video => card(video, onDismiss))) : el('div', { class: 'empty' }, empty));
+
+const filter = { topic: null, text: '', unseen: false };
+function filterBar(topics, redraw) {
+  const chip = (label, on, change) => { const b = el('button', { type: 'button', 'aria-pressed': String(on) }, label); b.addEventListener('click', () => { change(); redraw(); }); return b; };
+  const search = el('input', { type: 'search', placeholder: '在标题和 UP 主里找', 'aria-label': '筛选视频' });
+  search.value = filter.text;
+  search.addEventListener('input', () => { filter.text = search.value; redraw(true); });
+  const interests = topics.filter(t => !t.hide);
+  return el('div', { class: 'chips' }, chip('全部', filter.topic === null, () => { filter.topic = null; }),
+    interests.map(t => chip(t.name, filter.topic === t.id, () => { filter.topic = filter.topic === t.id ? null : t.id; })),
+    chip('只看没看完的', filter.unseen, () => { filter.unseen = !filter.unseen; }), search, el('a', { class: 'muted', href: '#/topics' }, '设置主题'));
+}
+const passes = v => (filter.topic === null || v.topics.includes(filter.topic)) && (!filter.unseen || !v.done)
+  && `${v.title} ${v.owner_name}`.toLowerCase().includes(filter.text.trim().toLowerCase());
+
+const watchFirst = () => el('span', {}, '在上方粘贴 BV 号或链接，视频就会放到这里。');
+async function homePage(id) {
+  const chips = el('div'), body = el('div');
+  main.replaceChildren(chips, body);
+  let data;
+  const show = async () => {
+    data = await api('/api/home');
+    if (!sameRoute(id)) return false;
+    if (!data.topics.some(t => t.id === filter.topic)) filter.topic = null;
+    draw(chips.contains(document.activeElement));
+    return data.refreshing;
+  };
+  const draw = keepChips => {
+    if (!keepChips) chips.replaceChildren(filterBar(data.topics, draw));
+    const filtering = filter.topic !== null || filter.unseen || filter.text.trim();
+    const none = '没有符合筛选条件的视频。';
+    const dismiss = async video => { await api(`/api/videos/${video.bvid}/dismissed`, 'PUT'); data.following = data.following.filter(v => v.bvid !== video.bvid); draw(true); };
+    const refresh = action(data.refreshing ? '正在更新…' : '检查更新', async () => { await api('/api/refresh', 'POST'); poll(show, 1500); });
+    if (data.refreshing) refresh.setAttribute('aria-busy', 'true');
+    const [going, following, saved, mine] = [data.continue, data.following, data.saved, data.mine].map(list => list.filter(passes));
+    body.replaceChildren(...[
+      going.length ? section('继续看', going, '') : null,
+      section('关注的 UP 主', following, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { href: '#/follows' }, '关注'), ' 添加 UP 主。'), el('div', { class: 'row' }, [!data.refreshing && data.refresh_error && following.length ? el('span', { class: 'muted' }, '部分 UP 主未能更新') : null, data.hidden_count ? el('span', { class: 'muted' }, `屏蔽了 ${data.hidden_count} 个`) : null].filter(Boolean), refresh), dismiss),
+      section('我挑的视频', saved, filtering ? none : watchFirst()),
+      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { href: '#/follows' }, '关注'), ' 里把自己的账号标为“我的账号”，已发布的视频就会显示在这里。')),
+    ].filter(Boolean));
+  };
+  if (await show()) poll(show, 3000);
+}
+
+// ---------- news ----------
+async function countUnread() {
+  const unread = (await api('/api/news')).filter(v => v.unread).length;
+  const badge = document.getElementById('unread');
+  badge.textContent = unread; badge.hidden = !unread; badge.setAttribute('aria-label', `${unread} 条未读`);
+}
+async function newsPage(id) {
+  const rows = await api('/api/news');
+  if (!sameRoute(id)) return;
+  const days = new Map();
+  for (const v of rows) { const key = new Date(v.found * 1000).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' }); days.set(key, [...(days.get(key) || []), v]); }
+  main.replaceChildren(el('h1', {}, '动态'), el('p', { class: 'muted' }, '关注的 UP 主发布新视频后，会出现在这里。每 3 小时检查一次。'),
+    ...(rows.length ? [...days].map(([key, list]) => el('section', {}, el('div', { class: 'head' }, el('h2', {}, key)), el('div', { class: 'list' }, list.map(v => el('div', { class: 'item' },
+      el('a', { class: 'cover', href: watchLink(v.bvid), tabindex: '-1', 'aria-hidden': 'true' }, image(v.cover), el('span', { class: 'badge' }, clock(v.duration))),
+      el('div', { class: 'grow' }, el('div', { class: 'muted' }, v.unread && el('span', { class: 'dot', title: '未读' }), `${v.owner_name} · ${new Date(v.published * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 发布`), el('a', { class: 'title', href: watchLink(v.bvid) }, v.title)),
+      action('不感兴趣', async () => { await api(`/api/videos/${v.bvid}/dismissed`, 'PUT'); await newsPage(id); }, 'plain')))))) : [el('div', { class: 'empty' }, '还没有新动态。')]));
+  await api('/api/news/seen', 'PUT');
+  await countUnread();
+}
+
+// ---------- my space ----------
+function spaceSettings(data, show) {
+  const name = el('input', { type: 'text', 'aria-label': '昵称', maxlength: 40, required: true }); name.value = me.display_name || '';
+  const uid = el('input', { type: 'text', 'aria-label': 'B 站 UID', placeholder: 'UID 或空间链接（space.bilibili.com/…）', required: true });
+  return [
+    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '填 UID 就能绑定，不用登录 B 站，可以绑定多个。它们的公开投稿会显示在“投稿”里。'),
+      form(el('form', { class: 'inline' }, uid, el('button', { class: 'primary' }, '绑定')), async () => { await api('/api/follows', 'POST', { uploader: uid.value, mine: true }); await show(); toast('已绑定，正在读取投稿'); poll(() => show(true), 3000); }),
+      data.accounts.length ? el('div', { class: 'list' }, data.accounts.map(a => el('div', { class: 'item' },
+        el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`), el('div', { class: a.error && !a.refreshing ? 'error' : 'muted' }, a.refreshing ? '正在读取投稿…' : a.error || `UID ${a.id}`)),
+        action('解除绑定', async () => { await api(`/api/follows/${a.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有绑定账号。')),
+    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '昵称')), form(el('form', { class: 'inline' }, name, el('button', {}, '保存')), async () => {
+      await api('/auth/api/profile', 'PATCH', { display_name: name.value.trim() });
+      me.display_name = name.value.trim(); showAccount(); await show(); toast('已保存');
+    }), el('a', { class: 'link', href: '/auth/profile' }, '修改登录密码')),
+  ];
+}
+const SPACE_TABS = [['uploads', '投稿'], ['saved', '我挑的视频'], ['history', '观看记录'], ['dismissed', '不感兴趣'], ['settings', '设置']];
+const draftCard = row => el('article', { class: 'card' }, el('a', { class: 'cover', href: `#/draft/${row.id}`, tabindex: '-1', 'aria-hidden': 'true' }, image(row.cover), !row.has_video && el('span', { class: 'badge' }, '还没有视频')),
+  el('a', { class: 'title', href: `#/draft/${row.id}` }, row.title), el('div', { class: 'muted' }, `更新于 ${day(row.updated)}`));
+async function spacePage(id, tabName) {
+  const tab = SPACE_TABS.some(([key]) => key === tabName) ? tabName : 'uploads';
+  document.title = '我的主页 - ChatBili';
+  const show = async quiet => {
+    const data = await api('/api/me');
+    if (!sameRoute(id)) return false;
+    if (tab === 'settings' && quiet && main.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return true;
+    const busy = data.accounts.some(a => a.refreshing);
+    const stat = (label, value, href) => el('a', { href }, el('strong', {}, value), el('span', { class: 'muted' }, label));
+    const grid = (list, make, empty) => list.length ? el('div', { class: 'grid' }, list.map(make)) : el('div', { class: 'empty' }, empty);
+    const drop = (path, method) => async video => { await api(`/api/videos/${video.bvid}/${path}`, method); await show(); };
+    const views = {
+      uploads: () => {
+        const failed = data.accounts.find(a => a.error);
+        const empty = !data.accounts.length ? el('span', {}, '还没有绑定 B 站账号。在', el('a', { class: 'link', href: '#/me/settings' }, '设置'), '里填 UID，投稿就会显示在这里。')
+          : busy ? '正在读取你的投稿…' : failed ? failed.error : '还没有读到公开投稿。';
+        return [el('section', {}, el('div', { class: 'head' }, el('h2', {}, 'B 站投稿'), el('span', { class: 'muted' }, busy ? '正在更新…' : data.uploads.length && failed ? failed.error : '')), grid(data.uploads, v => card(v), empty)),
+          el('section', {}, el('div', { class: 'head' }, el('h2', {}, '预览稿'), el('a', { class: 'button', href: '#/draft/new' }, '新建预览')), grid(data.drafts, draftCard, '还没有预览稿。'))];
+      },
+      saved: () => [grid(data.saved, v => card(v, drop('saved', 'DELETE'), { label: '移出' }), watchFirst())],
+      history: () => [grid(data.history, v => card(v, drop('history', 'DELETE'), { label: '移除', page: v.last_page, note: `${v.owner_name} · ${day(v.last_at)} 看过` }), '还没有观看记录。')],
+      settings: () => spaceSettings(data, show),
+      dismissed: () => [grid(data.dismissed, v => card(v, drop('dismissed', 'DELETE'), { label: '恢复' }), '没有标为不感兴趣的视频。')],
+    };
+    const counts = { uploads: data.uploads.length + data.drafts.length, saved: data.saved.length, history: data.history.length, dismissed: data.dismissed.length };
+    main.replaceChildren(
+      el('div', { class: 'panel space' }, el('span', { class: 'avatar big', 'aria-hidden': 'true' }, initial()),
+        el('div', { class: 'who' }, el('h1', {}, me.display_name || '我的主页'),
+          el('div', { class: 'muted' }, data.accounts.length ? ['B 站账号：', data.accounts.flatMap((a, n) => [n ? '、' : '', el('a', { class: 'link', href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`)])] : '未绑定 B 站账号')),
+
+        el('div', { class: 'stats' }, stat('关注', data.following, '#/follows'), stat('缓存', data.cached, '#/cache'), stat(`共 ${bytes(data.quota)}`, bytes(data.used), '#/cache'))),
+      el('div', { class: 'tabs' }, SPACE_TABS.map(([key, label]) => el('a', { href: `#/me/${key}`, 'aria-current': key === tab && 'page' }, key in counts ? `${label} ${counts[key]}` : label))),
+      ...views[tab]());
+    return busy;
+  };
+  if (await show()) poll(() => show(true), 3000);
+}
+function showAccount() {
+  const account = document.getElementById('me');
+  account.querySelector('.avatar').textContent = initial();
+  account.querySelector('.name').textContent = me.display_name || '我的主页';
+}
+const initial = () => (me.display_name || '我').trim().slice(0, 1).toUpperCase();
+
+// ---------- watch ----------
+function localPlayer(box, options, danmaku) {
+  const holder = el('div'); box.replaceChildren(holder);
+  const plugins = danmaku && window.artplayerPluginDanmuku ? [window.artplayerPluginDanmuku({ danmuku: danmaku, emitter: false, speed: 7, opacity: 0.85 })] : [];
+  const art = new window.Artplayer({ container: holder, lang: 'zh-cn', setting: true, playbackRate: true, fullscreen: true, fullscreenWeb: true, pip: true, hotkey: true, theme: '#00aeec', plugins, ...options });
+  cleanup.push(() => art.destroy(true));
+  return art;
+}
+async function watchPage(id, bvid, pageText) {
+  let video = await api(`/api/videos/${bvid}`);
+  if (!sameRoute(id)) return;
+  const page = Math.min(Math.max(parseInt(pageText, 10) || 1, 1), video.parts.length);
+  const part = video.parts.find(p => p.page === page) || video.parts[0];
+  document.title = `${video.title} - ChatBili`;
+  api(`/api/videos/${bvid}/${page}/visit`, 'PUT').catch(() => {});
+  const box = el('div', { class: 'player' }), controls = el('div'), done = el('div');
+  const cacheOf = () => video.caches.find(c => c.page === page);
+  const progress = () => video.progress.find(p => p.page === page);
+  const saveProgress = (position, finished) => api(`/api/videos/${bvid}/${page}/progress`, 'PUT', { position, done: finished });
+  let mode = '';
+
+  const online = () => {
+    mode = 'online';
+    const query = new URLSearchParams({ bvid, p: page, autoplay: 0 });
+    box.replaceChildren(el('iframe', { src: `https://player.bilibili.com/player.html?${query}`, title: video.title, allow: 'fullscreen; autoplay; encrypted-media', allowfullscreen: true }));
+  };
+  const local = cache => {
+    mode = 'local';
+    const start = progress();
+    let sent = 0;
+    const base = `/media/${bvid}/${page}`;
+    const art = localPlayer(box, { url: `${base}/video`, type: 'mp4', poster: video.cover }, cache.has_danmaku ? `${base}/danmaku.xml` : null);
+    art.once('video:loadedmetadata', () => { if (start && !start.done && start.position < art.duration - 5) art.currentTime = start.position; });
+    const store = finished => { if (art.currentTime > 1) { sent = art.currentTime; saveProgress(art.currentTime, finished || !!(progress() || {}).done).catch(() => {}); } };
+    art.on('video:timeupdate', () => { if (Math.abs(art.currentTime - sent) > 10) store(false); });
+    art.on('video:pause', () => store(false));
+    art.on('video:ended', async () => { store(true); await reload().catch(() => {}); });
+    cleanup.unshift(() => store(false));
+  };
+  const reload = async () => { const fresh = await api(`/api/videos/${bvid}`); if (sameRoute(id)) { video = fresh; draw(); } };
+
+  function draw() {
+    const cache = cacheOf(), finished = !!(progress() || {}).done;
+    const remove = label => action(label, async () => {
+      await api(`/api/cache/${bvid}/${page}`, 'DELETE');
+      if (mode === 'local') { cleanup.forEach(run => run()); cleanup = []; online(); }
+      await reload();
+    }, 'plain danger');
+    let state;
+    if (!cache) state = [action('缓存到服务器', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }, 'primary'), el('span', { class: 'muted' }, '缓存后可以续播和下载，弹幕也会存下来')];
+    else if (cache.status === 'ready') state = [
+      mode === 'online' && action('播放缓存', async () => { local(cache); draw(); }, 'primary'),
+      mode === 'local' && action('改为在线播放', async () => { cleanup.forEach(run => run()); cleanup = []; online(); draw(); }),
+      el('a', { class: 'button', href: `/media/${bvid}/${page}/video?download=true` }, '下载'),
+      action('同步弹幕', async () => { const result = await api(`/api/cache/${bvid}/${page}/danmaku`, 'POST'); toast(`已同步 ${result.count} 条弹幕`); await reload(); if (mode === 'local') { cleanup.forEach(run => run()); cleanup = []; local(cacheOf()); } }),
+      el('span', { class: 'muted' }, [cache.height && `${cache.height}P`, bytes(cache.size)].filter(Boolean).join(' · ')), remove('删除缓存')];
+    else if (cache.status === 'failed') state = [action('重试缓存', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }), remove('移除'), el('span', { class: 'error' }, `缓存失败：${cache.error || '未知原因'}`)];
+    else state = [el('span', {}, cache.status === 'queued' ? '缓存排队中' : `正在缓存，已下载 ${bytes(cache.size)}`), remove('取消')];
+    controls.replaceChildren(el('div', { class: 'row' }, ...state.filter(Boolean)));
+    done.replaceChildren(el('div', { class: 'row' },
+      action(finished ? '标为未看完' : '标为看完', async () => { await saveProgress(finished ? 0 : part.duration, !finished); await reload(); }),
+      action(video.saved ? '移出我挑的视频' : '加入我挑的视频', async () => { await api(`/api/videos/${bvid}/saved`, video.saved ? 'DELETE' : 'PUT'); await reload(); }),
+      !video.followed && action('关注这位 UP 主', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
+      el('a', { class: 'button', href: `https://www.bilibili.com/video/${bvid}?p=${page}`, target: '_blank', rel: 'noopener noreferrer' }, '在 B 站打开')));
+  }
+  let polling = false;
+  function watchCache() {
+    if (polling) return; polling = true;
+    const busy = () => ['queued', 'running'].includes((cacheOf() || {}).status);
+    poll(async () => { await reload(); const again = busy(); if (!again) polling = false; return again; }, 1500);
+  }
+  const finishedPages = new Set(video.progress.filter(p => p.done).map(p => p.page));
+  main.replaceChildren(el('div', { class: 'watch' },
+    el('div', {}, box, el('div', { class: 'info' }, el('h1', {}, video.title),
+      el('div', { class: 'muted' }, el('a', { href: `https://space.bilibili.com/${video.owner_id}`, target: '_blank', rel: 'noopener noreferrer' }, video.owner_name), ` · ${day(video.published)} · ${clock(part.duration)}`)),
+      controls, el('p'), done, video.description && el('div', { class: 'description' }, video.description)),
+    el('aside', {}, el('div', { class: 'panel' }, el('h2', {}, video.parts.length > 1 ? `选集（${video.parts.length}）` : '本视频'),
+      el('div', { class: 'parts' }, video.parts.map(p => el('a', { href: watchLink(bvid, p.page), 'aria-current': p.page === page && 'true', title: p.title },
+        el('span', {}, `${finishedPages.has(p.page) ? '✓ ' : ''}${p.page}. ${p.title}`), el('span', { class: 'muted' }, clock(p.duration)))))))));
+  const cache = cacheOf();
+  if (cache && cache.status === 'ready') local(cache); else online();
+  draw();
+  if (cache && ['queued', 'running'].includes(cache.status)) watchCache();
+}
+
+// ---------- follows ----------
+async function followsPage(id) {
+  const input = el('input', { type: 'text', 'aria-label': 'UP 主', placeholder: 'UP 主的 UID 或空间链接', required: true });
+  const mine = el('input', { type: 'checkbox' });
+  const list = el('div');
+  const show = async () => {
+    const rows = await api('/api/follows');
+    if (!sameRoute(id)) return false;
+    list.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map(row => el('div', { class: 'item' },
+      el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`), row.mine ? el('span', { class: 'muted' }, ' · 我的账号') : null,
+        el('div', { class: row.error && !row.refreshing ? 'error' : 'muted' }, row.refreshing ? '正在读取视频…' : row.error || `上次更新 ${new Date(row.checked * 1000).toLocaleString('zh-CN')}`)),
+      action(row.mine ? '取消我的账号' : '标为我的账号', async () => { await api('/api/follows', 'POST', { uploader: String(row.id), mine: !row.mine }); await show(); }),
+      action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何人。'));
+    return rows.some(row => row.refreshing);
+  };
+  main.replaceChildren(el('h1', {}, '关注'), form(el('form', { class: 'inline' }, input, el('label', { class: 'check' }, mine, '这是我的账号'), el('button', { class: 'primary' }, '添加')), async () => {
+    await api('/api/follows', 'POST', { uploader: input.value, mine: mine.checked });
+    input.value = ''; mine.checked = false; if (await show()) poll(show, 2000);
+  }), list);
+  if (await show()) poll(show, 2000);
+}
+
+// ---------- topics ----------
+async function topicsPage(id) {
+  const name = el('input', { type: 'text', 'aria-label': '主题名称', placeholder: '名称，如：数论', maxlength: 40, required: true });
+  const words = el('input', { type: 'text', 'aria-label': '关键词', placeholder: '关键词，用逗号分隔；不填就用名称', maxlength: 500 });
+  const hide = el('input', { type: 'checkbox' });
+  const list = el('div');
+  const show = async () => {
+    const rows = await api('/api/topics');
+    if (!sameRoute(id)) return;
+    list.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map(row => el('div', { class: 'item' },
+      el('div', { class: 'grow' }, row.name, row.hide ? el('span', { class: 'muted' }, ' · 屏蔽') : null, el('div', { class: 'muted' }, row.words.join('、'))),
+      action('删除', async () => { await api(`/api/topics/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有主题。'));
+  };
+  main.replaceChildren(el('h1', {}, '主题'), el('p', { class: 'muted' }, '标题、简介、分集名或 UP 主名里出现任一关键词，就算属于这个主题。首页可以按主题筛选；屏蔽的词只作用于关注的 UP 主。'),
+    form(el('form', { class: 'inline' }, name, words, el('label', { class: 'check' }, hide, '屏蔽'), el('button', { class: 'primary' }, '添加')), async () => {
+      await api('/api/topics', 'POST', { name: name.value, words: words.value, hide: hide.checked });
+      name.value = words.value = ''; hide.checked = false; await show();
+    }), list);
+  await show();
+}
+
+// ---------- cache ----------
+async function cachePage(id) {
+  const show = async () => {
+    const data = await api('/api/cache');
+    if (!sameRoute(id)) return false;
+    const names = { queued: '排队中', running: '正在缓存', ready: '已缓存', failed: '失败' };
+    main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, '缓存'), el('span', { class: 'muted' }, `已用 ${bytes(data.used)}，共 ${bytes(data.quota)}（含预览稿）`)),
+      data.items.length ? el('div', { class: 'list' }, data.items.map(row => el('div', { class: 'item' },
+        el('a', { class: 'cover', href: watchLink(row.bvid, row.page), tabindex: '-1', 'aria-hidden': 'true' }, image(row.cover)),
+        el('div', { class: 'grow' }, el('a', { class: 'title', href: watchLink(row.bvid, row.page) }, row.title), el('div', { class: 'muted' }, `${row.owner_name} · 第 ${row.page} 集 · ${names[row.status]}${row.size ? ` · ${bytes(row.size)}` : ''}`), row.error && el('div', { class: 'error' }, row.error)),
+        row.status === 'ready' && el('a', { class: 'button', href: `/media/${row.bvid}/${row.page}/video?download=true` }, '下载'),
+        action('删除', async () => { await api(`/api/cache/${row.bvid}/${row.page}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有缓存。播放视频时点“缓存到服务器”。'));
+    return data.items.some(row => ['queued', 'running'].includes(row.status));
+  };
+  if (await show()) poll(show, 2000);
+}
+
+// ---------- drafts ----------
+const BILI_UPLOAD = 'https://member.bilibili.com/platform/upload/video/frame';
+const biliUpload = () => el('a', { class: 'button', href: BILI_UPLOAD, target: '_blank', rel: 'noopener noreferrer' }, '打开 B 站投稿页');
+async function draftsPage(id) {
+  const rows = await api('/api/drafts');
+  if (!sameRoute(id)) return;
+  main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, '投稿'), el('div', { class: 'row' }, biliUpload(), el('a', { class: 'button primary', href: '#/draft/new' }, '新建预览'))),
+    el('p', { class: 'muted' }, '预览稿只有你自己能看到。'),
+    rows.length ? el('div', { class: 'grid' }, rows.map(draftCard)) : el('div', { class: 'empty' }, '还没有预览稿。'));
+}
+function uploadFile(path, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('PUT', path);
+    request.setRequestHeader('x-csrf-token', csrf);
+    request.setRequestHeader('x-file-name', encodeURIComponent(file.name));
+    request.setRequestHeader('content-type', 'application/octet-stream');
+    request.upload.onprogress = event => event.lengthComputable && onProgress(event.loaded / event.total);
+    request.onload = () => { if (request.status < 300) return resolve(); let text; try { text = JSON.parse(request.responseText).detail; } catch { /* not JSON */ } reject(new Error(typeof text === 'string' ? text : request.status === 413 ? '文件太大' : '上传失败，请重试')); };
+    request.onerror = () => reject(new Error('网络中断，上传失败'));
+    request.send(file);
+  });
+}
+async function draftEditPage(id, draftId) {
+  const draft = draftId === 'new' ? { title: '', description: '', tags: '' } : await api(`/api/drafts/${draftId}`);
+  if (!sameRoute(id)) return;
+  const title = el('input', { type: 'text', maxlength: 80, required: true }); title.value = draft.title;
+  const description = el('textarea', { maxlength: 2000 }); description.value = draft.description;
+  const tags = el('input', { type: 'text', maxlength: 300, placeholder: '用逗号分隔' }); tags.value = draft.tags;
+  const video = el('input', { type: 'file', accept: '.mp4,.m4v,.mov,.webm' }), cover = el('input', { type: 'file', accept: '.jpg,.jpeg,.png,.webp' });
+  const status = el('p', { class: 'muted', role: 'status' });
+  const field = (label, node, hint) => el('label', { class: 'field' }, el('span', {}, label), node, hint && el('small', { class: 'muted' }, hint));
+  let currentId = draft.id;
+  const node = form(el('form', { class: 'panel' }, field('标题', title), field('视频', video, draft.video_name ? `已有：${draft.video_name}（${bytes(draft.size)}），选择新文件会替换` : 'mp4、mov、m4v 或 webm'), field('封面', cover, draft.cover ? '已有封面，选择新图片会替换' : 'jpg、png 或 webp'), field('简介', description), field('标签', tags), status, el('button', { class: 'primary' }, '保存并预览')), async () => {
+    const body = { title: title.value.trim(), description: description.value, tags: tags.value };
+    if (!body.title) throw new Error('请填写标题');
+    if (currentId) await api(`/api/drafts/${currentId}`, 'PUT', body); else currentId = (await api('/api/drafts', 'POST', body)).id;
+    try {
+      if (cover.files[0]) { await uploadFile(`/api/drafts/${currentId}/cover`, cover.files[0], () => {}); cover.value = ''; }
+      if (video.files[0]) await uploadFile(`/api/drafts/${currentId}/video`, video.files[0], p => { status.textContent = `正在上传视频 ${Math.round(p * 100)}%`; });
+    } catch (error) { status.textContent = '文字已保存，文件没有上传完。'; throw error; }
+    if (sameRoute(id)) location.hash = `#/draft/${currentId}`;
+  });
+  main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, draft.id ? '编辑预览稿' : '新建预览'), biliUpload()), node);
+}
+async function draftPage(id, draftId) {
+  const draft = await api(`/api/drafts/${draftId}`);
+  if (!sameRoute(id)) return;
+  document.title = `${draft.title} - 预览`;
+  const box = el('div', { class: 'player' });
+  const copy = (label, text) => text && action(label, async () => { await navigator.clipboard.writeText(text); toast('已复制'); });
+  main.replaceChildren(el('div', { class: 'watch' },
+    el('div', {}, draft.has_video ? box : el('div', { class: 'empty' }, '还没有上传视频。'),
+      el('div', { class: 'info' }, el('h1', {}, draft.title), el('div', { class: 'muted' }, `预览稿 · 更新于 ${day(draft.updated)}`)),
+      el('div', { class: 'description' }, draft.description), draft.tags && el('p', { class: 'muted' }, `标签：${draft.tags}`)),
+    el('aside', {}, el('div', { class: 'panel' }, el('h2', {}, '预览稿'), el('p', { class: 'muted' }, '只有你自己能看到。满意后到 B 站投稿页发布，标题和简介可以从这里复制。'),
+      el('div', { class: 'row' }, biliUpload(), copy('复制标题', draft.title), copy('复制简介', draft.description), copy('复制标签', draft.tags),
+        draft.has_video && el('a', { class: 'button', href: `/drafts/${draft.id}/video?download=true` }, '下载视频'), el('a', { class: 'button', href: `#/draft/${draft.id}/edit` }, '编辑'),
+        action('删除', async () => { if (!confirm(`删除预览稿“${draft.title}”？视频文件也会删除，不能恢复。`)) return; await api(`/api/drafts/${draft.id}`, 'DELETE'); location.hash = '#/drafts'; }, 'plain danger'))))));
+  if (draft.has_video) localPlayer(box, { url: `/drafts/${draft.id}/video`, type: 'mp4', ...(draft.cover ? { poster: draft.cover } : {}) }, null);
+}
+
+// ---------- routing ----------
+async function navigate() {
+  const id = ++route;
+  cleanup.forEach(run => run()); cleanup = [];
+  const [name = '', a, b] = location.hash.replace(/^#\/?/, '').split('/');
+  const group = { v: '', draft: 'drafts' }[name] ?? name;
+  for (const link of document.querySelectorAll('nav a, #me')) {
+    if (name !== 'v' && link.getAttribute('href') === `#/${group}`) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+  }
+  document.title = 'ChatBili';
+  main.replaceChildren(el('p', { class: 'muted' }, '正在加载…')); scrollTo(0, 0);
+  try {
+    if (name === 'v') await watchPage(id, a, b);
+    else if (name === 'me') await spacePage(id, a);
+    else if (name === 'news') await newsPage(id);
+    else if (name === 'follows') await followsPage(id);
+    else if (name === 'topics') await topicsPage(id);
+    else if (name === 'cache') await cachePage(id);
+    else if (name === 'drafts') await draftsPage(id);
+    else if (name === 'draft') await (a === 'new' || b === 'edit' ? draftEditPage(id, a) : draftPage(id, a));
+    else await homePage(id);
+  } catch (error) {
+    if (sameRoute(id)) main.replaceChildren(el('div', { class: 'empty' }, el('p', { class: 'error' }, error.message), action('重试', navigate)));
+  }
+}
+(async () => {
+  const session = await fetch('/auth/session', { credentials: 'same-origin' }).then(r => r.json()).catch(() => ({}));
+  csrf = session.csrf_token || ''; me = session.user || {};
+  showAccount();
+  const input = document.getElementById('add-input');
+  form(document.getElementById('add'), async () => {
+    const added = await api('/api/videos', 'POST', { target: input.value });
+    input.value = ''; location.hash = watchLink(added.bvid, added.page);
+  });
+  document.getElementById('logout').addEventListener('click', async () => {
+    await fetch('/auth/logout', { method: 'POST', headers: { 'x-csrf-token': csrf }, credentials: 'same-origin' });
+    location.href = '/auth/';
+  });
+  addEventListener('hashchange', navigate);
+  navigate();
+  countUnread().catch(() => {});
+  setInterval(() => { if (!document.hidden) countUnread().catch(() => {}); }, 5 * 60 * 1000);
+})();

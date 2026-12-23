@@ -1,0 +1,331 @@
+"""SQLite storage. Every personal record belongs to one website user."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+
+from chatbili.info import VideoInfo
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos (
+  bvid TEXT PRIMARY KEY, title TEXT NOT NULL, cover TEXT, description TEXT, duration INTEGER,
+  published INTEGER, owner_id INTEGER, owner_name TEXT, parts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS videos_owner ON videos(owner_id, published);
+CREATE TABLE IF NOT EXISTS saved (
+  user TEXT, bvid TEXT, added REAL, PRIMARY KEY (user, bvid));
+CREATE TABLE IF NOT EXISTS uploaders (
+  id INTEGER PRIMARY KEY, name TEXT, checked REAL DEFAULT 0, error TEXT);
+CREATE TABLE IF NOT EXISTS follows (
+  user TEXT, uploader INTEGER, mine INTEGER DEFAULT 0, added REAL, PRIMARY KEY (user, uploader));
+CREATE TABLE IF NOT EXISTS progress (
+  user TEXT, bvid TEXT, page INTEGER, position REAL, done INTEGER, updated REAL,
+  PRIMARY KEY (user, bvid, page));
+CREATE TABLE IF NOT EXISTS visits (
+  user TEXT, bvid TEXT, page INTEGER, at REAL, PRIMARY KEY (user, bvid));
+CREATE TABLE IF NOT EXISTS caches (
+  bvid TEXT, page INTEGER, status TEXT, path TEXT, danmaku TEXT, size INTEGER DEFAULT 0,
+  height INTEGER, error TEXT, created REAL, PRIMARY KEY (bvid, page));
+CREATE TABLE IF NOT EXISTS cache_users (
+  user TEXT, bvid TEXT, page INTEGER, added REAL, PRIMARY KEY (user, bvid, page));
+CREATE TABLE IF NOT EXISTS topics (
+  id INTEGER PRIMARY KEY, user TEXT NOT NULL, name TEXT NOT NULL, words TEXT NOT NULL,
+  hide INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS dismissed (
+  user TEXT, bvid TEXT, added REAL, PRIMARY KEY (user, bvid));
+CREATE TABLE IF NOT EXISTS baselines (uploader INTEGER PRIMARY KEY, at REAL);
+CREATE TABLE IF NOT EXISTS news (
+  bvid TEXT PRIMARY KEY, uploader INTEGER, found REAL, sent INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS news_seen (user TEXT PRIMARY KEY, at REAL);
+CREATE TABLE IF NOT EXISTS drafts (
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '',
+  tags TEXT DEFAULT '', video TEXT, video_name TEXT, size INTEGER DEFAULT 0, cover TEXT,
+  created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS drafts_user ON drafts(user, updated);
+"""
+
+
+class Store:
+    def __init__(self, path: Path) -> None:
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    @contextmanager
+    def _write(self):
+        with self._lock, self._db:
+            yield self._db
+
+    def _all(self, sql: str, *args) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._db.execute(sql, args)]
+
+    def _one(self, sql: str, *args) -> dict | None:
+        return next(iter(self._all(sql, *args)), None)
+
+    # videos -------------------------------------------------------------
+    def put_video(self, info: VideoInfo) -> None:
+        row = asdict(info)
+        row["parts"] = json.dumps(row["parts"], ensure_ascii=False)
+        with self._write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO videos VALUES (:bvid,:title,:cover,:description,:duration,"
+                ":published,:owner_id,:owner_name,:parts)", row)
+
+    @staticmethod
+    def _video(row: dict | None) -> dict | None:
+        if row:
+            row["parts"] = json.loads(row["parts"])
+        return row
+
+    def video(self, bvid: str) -> dict | None:
+        return self._video(self._one("SELECT * FROM videos WHERE bvid=?", bvid))
+
+    # personal lists -------------------------------------------------------
+    def save(self, user: str, bvid: str) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO saved VALUES (?,?,?)", (user, bvid, time.time()))
+
+    def unsave(self, user: str, bvid: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM saved WHERE user=? AND bvid=?", (user, bvid))
+
+    def is_saved(self, user: str, bvid: str) -> bool:
+        return self._one("SELECT 1 FROM saved WHERE user=? AND bvid=?", user, bvid) is not None
+
+    def saved(self, user: str) -> list[dict]:
+        return [self._video(r) for r in self._all(
+            "SELECT v.* FROM saved s JOIN videos v USING (bvid) WHERE s.user=? ORDER BY s.added DESC", user)]
+
+    def follow(self, user: str, uploader: int, mine: bool) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO uploaders (id) VALUES (?)", (uploader,))
+            db.execute(
+                "INSERT INTO follows VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET mine=excluded.mine",
+                (user, uploader, int(mine), time.time()))
+
+    def unfollow(self, user: str, uploader: int) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM follows WHERE user=? AND uploader=?", (user, uploader))
+
+    def follows(self, user: str) -> list[dict]:
+        return self._all(
+            "SELECT u.*, f.mine FROM follows f JOIN uploaders u ON u.id=f.uploader "
+            "WHERE f.user=? ORDER BY f.mine DESC, f.added", user)
+
+    def due_uploaders(self, every: float, retry: float) -> list[int]:
+        """Followed uploaders whose list is old, or whose last attempt failed a while ago."""
+        now = time.time()
+        return [r["id"] for r in self._all(
+            "SELECT id FROM uploaders WHERE id IN (SELECT uploader FROM follows) AND "
+            "checked < CASE WHEN error IS NULL THEN ? ELSE ? END ORDER BY checked", now - every, now - retry)]
+
+    def set_uploader(self, uploader: int, *, name: str | None, error: str | None) -> None:
+        with self._write() as db:
+            db.execute("UPDATE uploaders SET name=COALESCE(?,name), checked=?, error=? WHERE id=?",
+                       (name, time.time(), error, uploader))
+
+    def feed(self, user: str, *, mine: bool, limit: int = 200) -> list[dict]:
+        return [self._video(r) for r in self._all(
+            "SELECT v.* FROM follows f JOIN videos v ON v.owner_id=f.uploader "
+            "WHERE f.user=? AND f.mine=? AND NOT EXISTS (SELECT 1 FROM dismissed d "
+            "WHERE d.user=f.user AND d.bvid=v.bvid) ORDER BY v.published DESC LIMIT ?", user, int(mine), limit)]
+
+    # news: videos published after the first complete look at an uploader ---------
+    def baseline(self, uploader: int) -> float | None:
+        row = self._one("SELECT at FROM baselines WHERE uploader=?", uploader)
+        return row["at"] if row else None
+
+    def set_baseline(self, uploader: int, at: float) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO baselines VALUES (?,?)", (uploader, at))
+
+    def add_news(self, uploader: int, bvid: str) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO news (bvid,uploader,found) VALUES (?,?,?)", (bvid, uploader, time.time()))
+
+    def news(self, user: str, limit: int = 100) -> list[dict]:
+        seen = (self._one("SELECT at FROM news_seen WHERE user=?", user) or {"at": 0})["at"]
+        rows = self._all(
+            "SELECT n.bvid, n.found FROM news n JOIN follows f ON f.uploader=n.uploader "
+            "WHERE f.user=? AND f.mine=0 AND n.found>=f.added AND NOT EXISTS (SELECT 1 FROM dismissed d "
+            "WHERE d.user=f.user AND d.bvid=n.bvid) ORDER BY n.found DESC LIMIT ?", user, limit)
+        return [{"video": self.video(r["bvid"]), "found": r["found"], "unread": r["found"] > seen} for r in rows]
+
+    def see_news(self, user: str) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR REPLACE INTO news_seen VALUES (?,?)", (user, time.time()))
+
+    def unsent_news(self, max_age: float) -> list[dict]:
+        return [self.video(r["bvid"]) for r in self._all(
+            "SELECT bvid FROM news WHERE sent=0 AND found>? ORDER BY found", time.time() - max_age)]
+
+    def mark_sent(self, bvid: str) -> None:
+        with self._write() as db:
+            db.execute("UPDATE news SET sent=1 WHERE bvid=?", (bvid,))
+
+    def dismiss(self, user: str, bvid: str, dismissed: bool) -> None:
+        with self._write() as db:
+            if dismissed:
+                db.execute("INSERT OR IGNORE INTO dismissed VALUES (?,?,?)", (user, bvid, time.time()))
+            else:
+                db.execute("DELETE FROM dismissed WHERE user=? AND bvid=?", (user, bvid))
+
+    def dismissed(self, user: str) -> list[dict]:
+        return [self._video(r) for r in self._all(
+            "SELECT v.* FROM dismissed d JOIN videos v USING (bvid) WHERE d.user=? ORDER BY d.added DESC", user)]
+
+    def is_mine(self, uploader: int) -> bool:
+        return self._one("SELECT 1 FROM follows WHERE uploader=? AND mine=1", uploader) is not None
+
+    def topics(self, user: str) -> list[dict]:
+        rows = self._all("SELECT id, name, words, hide FROM topics WHERE user=? ORDER BY hide, id", user)
+        return [{**row, "words": json.loads(row["words"]), "hide": bool(row["hide"])} for row in rows]
+
+    def add_topic(self, user: str, name: str, words: list[str], hide: bool) -> int:
+        with self._write() as db:
+            return db.execute("INSERT INTO topics (user,name,words,hide) VALUES (?,?,?,?)",
+                              (user, name, json.dumps(words, ensure_ascii=False), int(hide))).lastrowid
+
+    def delete_topic(self, user: str, topic_id: int) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM topics WHERE user=? AND id=?", (user, topic_id))
+
+    # progress ---------------------------------------------------------------
+    def set_progress(self, user: str, bvid: str, page: int, position: float, done: bool) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR REPLACE INTO progress VALUES (?,?,?,?,?,?)",
+                       (user, bvid, page, position, int(done), time.time()))
+
+    def progress(self, user: str, bvid: str | None = None) -> list[dict]:
+        sql = "SELECT bvid, page, position, done, updated FROM progress WHERE user=?"
+        if bvid:
+            return self._all(sql + " AND bvid=? ORDER BY page", user, bvid)
+        return self._all(sql + " ORDER BY updated DESC", user)
+
+    # history ------------------------------------------------------------------
+    def visit(self, user: str, bvid: str, page: int) -> None:
+        with self._write() as db:
+            db.execute("INSERT OR REPLACE INTO visits VALUES (?,?,?,?)", (user, bvid, page, time.time()))
+
+    def history(self, user: str, limit: int = 200) -> list[dict]:
+        """Opened or played videos, latest first, with the page and time of the last use."""
+        rows = self._all(
+            # SQLite takes `page` from the row that holds MAX(at).
+            "SELECT bvid, page, MAX(at) AS at FROM ("
+            "SELECT bvid, page, at FROM visits WHERE user=? UNION ALL "
+            "SELECT bvid, page, updated FROM progress WHERE user=?) GROUP BY bvid ORDER BY at DESC LIMIT ?",
+            user, user, limit)
+        return [{"video": video, "page": r["page"], "at": r["at"]} for r in rows if (video := self.video(r["bvid"]))]
+
+    def forget(self, user: str, bvid: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM visits WHERE user=? AND bvid=?", (user, bvid))
+            db.execute("DELETE FROM progress WHERE user=? AND bvid=?", (user, bvid))
+
+    # cache --------------------------------------------------------------------
+    def request_cache(self, user: str, bvid: str, page: int) -> bool:
+        """Register interest. Return True when a download has to be queued."""
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO cache_users VALUES (?,?,?,?)", (user, bvid, page, time.time()))
+            row = db.execute("SELECT status FROM caches WHERE bvid=? AND page=?", (bvid, page)).fetchone()
+            if row and row["status"] != "failed":
+                return False
+            db.execute(
+                "INSERT OR REPLACE INTO caches (bvid,page,status,created) VALUES (?,?,'queued',?)",
+                (bvid, page, time.time()))
+            return True
+
+    def release_cache(self, user: str, bvid: str, page: int) -> bool:
+        """Drop one user's claim. Return True when the finished files are unused now."""
+        with self._write() as db:
+            db.execute("DELETE FROM cache_users WHERE user=? AND bvid=? AND page=?", (user, bvid, page))
+            return self._drop_if_unused(db, bvid, page)
+
+    @staticmethod
+    def _drop_if_unused(db, bvid: str, page: int) -> bool:
+        # A running download is dropped by finish_cache instead.
+        return db.execute(
+            "DELETE FROM caches WHERE bvid=? AND page=? AND status!='running' AND NOT EXISTS "
+            "(SELECT 1 FROM cache_users u WHERE u.bvid=caches.bvid AND u.page=caches.page)",
+            (bvid, page)).rowcount > 0
+
+    def next_cache(self) -> dict | None:
+        with self._write() as db:
+            row = db.execute("SELECT * FROM caches WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            if row:
+                db.execute("UPDATE caches SET status='running' WHERE bvid=? AND page=?", (row["bvid"], row["page"]))
+            return dict(row) if row else None
+
+    def requeue_running(self) -> None:
+        with self._write() as db:
+            db.execute("UPDATE caches SET status='queued' WHERE status='running'")
+
+    def cache_size(self, bvid: str, page: int, size: int) -> None:
+        with self._write() as db:
+            db.execute("UPDATE caches SET size=? WHERE bvid=? AND page=?", (size, bvid, page))
+
+    def finish_cache(self, bvid: str, page: int, **values) -> bool:
+        """Record the outcome. Return True when nobody wants the files any more."""
+        row = {"path": None, "danmaku": None, "size": 0, "height": None, "error": None, **values}
+        with self._write() as db:
+            db.execute(
+                "UPDATE caches SET status=:status,path=:path,danmaku=:danmaku,size=:size,height=:height,"
+                "error=:error WHERE bvid=:bvid AND page=:page", {**row, "bvid": bvid, "page": page})
+            return self._drop_if_unused(db, bvid, page)
+
+    def set_danmaku(self, bvid: str, page: int, path: str) -> None:
+        with self._write() as db:
+            db.execute("UPDATE caches SET danmaku=? WHERE bvid=? AND page=? AND status='ready'", (path, bvid, page))
+
+    def caches(self, user: str, bvid: str | None = None) -> list[dict]:
+        return self._all(
+            "SELECT c.*, v.title, v.cover, v.owner_name FROM cache_users u JOIN caches c USING (bvid,page) "
+            "LEFT JOIN videos v USING (bvid) WHERE u.user=? AND (? IS NULL OR u.bvid=?) ORDER BY u.added DESC",
+            user, bvid, bvid)
+
+    def user_cache(self, user: str, bvid: str, page: int) -> dict | None:
+        return self._one(
+            "SELECT c.* FROM cache_users u JOIN caches c USING (bvid,page) WHERE u.user=? AND u.bvid=? AND u.page=?",
+            user, bvid, page)
+
+    def usage(self, user: str) -> int:
+        return self._one(
+            "SELECT (SELECT COALESCE(SUM(c.size),0) FROM cache_users u JOIN caches c USING (bvid,page) "
+            "WHERE u.user=?) + (SELECT COALESCE(SUM(size),0) FROM drafts WHERE user=?) AS n",
+            user, user)["n"]
+
+    # drafts: every query is limited to the author -------------------------------
+    def create_draft(self, user: str, draft_id: str, title: str) -> None:
+        now = time.time()
+        with self._write() as db:
+            db.execute("INSERT INTO drafts (id,user,title,created,updated) VALUES (?,?,?,?,?)",
+                       (draft_id, user, title, now, now))
+
+    def drafts(self, user: str) -> list[dict]:
+        return self._all("SELECT * FROM drafts WHERE user=? ORDER BY updated DESC", user)
+
+    def draft(self, user: str, draft_id: str) -> dict | None:
+        return self._one("SELECT * FROM drafts WHERE user=? AND id=?", user, draft_id)
+
+    def update_draft(self, user: str, draft_id: str, **values) -> None:
+        columns = [c for c in ("title", "description", "tags", "video", "video_name", "size", "cover") if c in values]
+        assignments = "".join(f"{c}=:{c}," for c in columns)
+        with self._write() as db:
+            db.execute(f"UPDATE drafts SET {assignments}updated=:now WHERE user=:user AND id=:id",
+                       {**values, "now": time.time(), "user": user, "id": draft_id})
+
+    def delete_draft(self, user: str, draft_id: str) -> bool:
+        with self._write() as db:
+            return db.execute("DELETE FROM drafts WHERE user=? AND id=?", (user, draft_id)).rowcount > 0

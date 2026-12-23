@@ -85,5 +85,19 @@ def download(
             click.echo(video.danmaku_path)
 
 
+@main.command("serve")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on.")
+@click.option("--port", type=int, default=18097, show_default=True, help="Port to listen on.")
+def serve(host, port):
+    """Run the ChatBili website (needs the web extra)."""
+    try:
+        import uvicorn
+
+        from chatbili.web.server import create_app
+    except ImportError as exc:
+        raise click.ClickException('Install the website first: pip install "ChatBili[web]"') from exc
+    uvicorn.run(create_app(), host=host, port=port, proxy_headers=False)
+
+
 if __name__ == "__main__":
     main()

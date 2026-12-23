@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -154,6 +155,30 @@ def _to_result(entry: dict) -> DownloadedVideo:
     )
 
 
+def download_danmaku(target: str, page: int, output_dir: str | Path) -> Path | None:
+    """Save the current danmaku of one part as XML. Return None when there is none."""
+    from yt_dlp import YoutubeDL
+    from yt_dlp.utils import YoutubeDLError
+
+    parsed = VideoTarget(parse_target(target).video_id, page)
+    options = {
+        "outtmpl": str(Path(output_dir).resolve()).replace("%", "%%") + "/%(id)s.%(ext)s",
+        "logtostderr": True,
+        "skip_download": True,
+        "writesubtitles": True,
+        "subtitleslangs": ["danmaku"],
+        "overwrites": True,
+        "extractor_retries": 3,
+    }
+    try:
+        with YoutubeDL(options) as downloader:
+            info = downloader.extract_info(parsed.url, download=True) or {}
+    except YoutubeDLError as exc:
+        raise BiliDownloadError(str(exc)) from exc
+    path = ((info.get("requested_subtitles") or {}).get("danmaku") or {}).get("filepath")
+    return Path(path) if path else None
+
+
 def download_video(
     target: str,
     output_dir: str | Path = ".",
@@ -163,12 +188,15 @@ def download_video(
     audio_only: bool = False,
     danmaku: bool = False,
     cookies_from_browser: str | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> list[DownloadedVideo]:
     """Download a video and return one result per part.
 
     All parts are downloaded unless ``page`` or a ``?p=N`` URL selects one.
     ``quality`` caps the resolution, for example 1080 or 720. An existing file for
     the same part is reused, even if it was downloaded at another quality.
+
+    ``on_progress`` receives the total number of bytes downloaded so far.
 
     Raises ValueError for invalid input and BiliDownloadError when a download fails.
     """
@@ -189,6 +217,14 @@ def download_video(
         cookies_from_browser=cookies_from_browser,
         ffmpeg=find_ffmpeg(),
     )
+    if on_progress is not None:
+        received: dict[str, int] = {}
+
+        def report(status: dict) -> None:
+            received[status.get("filename") or ""] = int(status.get("downloaded_bytes") or 0)
+            on_progress(sum(received.values()))
+
+        options["progress_hooks"] = [report]
     directory.mkdir(parents=True, exist_ok=True)
     try:
         with YoutubeDL(options) as downloader:
@@ -209,6 +245,7 @@ __all__ = [
     "DEFAULT_QUALITY",
     "DownloadedVideo",
     "VideoTarget",
+    "download_danmaku",
     "download_video",
     "find_ffmpeg",
     "parse_target",
