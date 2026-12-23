@@ -235,6 +235,22 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
     def health() -> dict:
         return {"ok": True, "version": __version__}
 
+    def uploader_view(f: dict, busy: set[int]) -> dict:
+        stored = int(f.get("stored_count") or 0)
+        total = f.get("total")
+        complete = bool(f.get("complete"))
+        has_more = (not complete) and (total is None or stored < total)
+        return {
+            "id": f["id"],
+            "name": f["name"],
+            "error": f["error"],
+            "refreshing": f["id"] in busy,
+            "stored": stored,
+            "total": total,
+            "complete": complete,
+            "has_more": has_more,
+        }
+
     @app.get("/api/home")
     def home(user: Reader) -> dict:
         follows = store.follows(user)
@@ -250,8 +266,8 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             "continue": [c for c in cards(user, started) if not c["done"]][:8],
             "saved": cards(user, store.saved(user)),
             "following": cards(user, shown),
-            "uploaders": [{"id": f["id"], "name": f["name"], "error": f["error"], "refreshing": f["id"] in busy}
-                          for f in follows if not f["mine"]],
+            "uploaders": [uploader_view(f, busy) for f in follows if not f["mine"]],
+            "mine_accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
             "hidden_count": len(feed) - len(shown),
             "topics": store.topics(user),
             "mine": cards(user, store.feed(user, mine=True)),
@@ -264,8 +280,7 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         follows, busy = store.follows(user), worker.refreshing()
         history = store.history(user)
         return {
-            "accounts": [{"id": f["id"], "name": f["name"], "error": f["error"], "refreshing": f["id"] in busy}
-                         for f in follows if f["mine"]],
+            "accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
             "following": sum(not f["mine"] for f in follows),
             "cached": sum(r["status"] == "ready" for r in store.caches(user)),
             "used": store.usage(user), "quota": quota,
@@ -292,11 +307,13 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
 
     @app.get("/api/videos/{bvid}")
     def video_detail(bvid: Bvid, user: Reader) -> dict:
-        if store.video(bvid) is None:
+        existing = store.video(bvid)
+        if existing is None or not existing.get("hydrated", True):
             try:
-                store.put_video(fetch_video(VideoTarget(bvid)))
+                store.put_video(fetch_video(VideoTarget(bvid)), hydrated=True)
             except BiliInfoError as exc:
-                raise HTTPException(502, str(exc)) from exc
+                if existing is None:
+                    raise HTTPException(502, str(exc)) from exc
         video = video_or_404(bvid)
         follow = next((f for f in store.follows(user) if f["id"] == video["owner_id"]), None)
         return {**video, "saved": store.is_saved(user, bvid), "followed": follow is not None,
@@ -375,7 +392,7 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
     @app.get("/api/follows")
     def follows(user: Reader) -> list[dict]:
         busy = worker.refreshing()
-        return [{**f, "refreshing": f["id"] in busy} for f in store.follows(user)]
+        return [{**f, **uploader_view(f, busy)} for f in store.follows(user)]
 
     @app.post("/api/follows")
     def add_follow(body: FollowInput, user: Writer) -> dict:
@@ -386,6 +403,13 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         store.follow(user, uploader, body.mine)
         worker.refresh([uploader])
         return {"id": uploader}
+
+    @app.post("/api/follows/{uploader}/more")
+    def load_more_follow(uploader: int, user: Writer) -> dict:
+        if not any(f["id"] == uploader for f in store.follows(user)):
+            raise HTTPException(404, "没有关注这位 UP 主")
+        worker.load_more(uploader)
+        return {"ok": True}
 
     @app.delete("/api/follows/{uploader}")
     def remove_follow(uploader: int, user: Writer) -> dict:

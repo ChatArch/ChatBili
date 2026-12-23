@@ -81,7 +81,7 @@ const section = (title, videos, empty, extra, onDismiss) => el('section', {}, el
 
 const loadHomeView = () => { try { return localStorage.getItem('chatbili.homeView') === 'mixed' ? 'mixed' : 'grouped'; } catch { return 'grouped'; } };
 const saveHomeView = value => { try { localStorage.setItem('chatbili.homeView', value); } catch { /* ignore */ } };
-const filter = { topic: null, text: '', unseen: false, uploader: null, homeView: loadHomeView(), expanded: new Set() };
+const filter = { topic: null, text: '', unseen: false, uploader: null, homeView: loadHomeView(), expanded: new Set(), pageLimit: {} };
 function filterBar(topics, redraw) {
   const chip = (label, on, change) => { const b = el('button', { type: 'button', 'aria-pressed': String(on) }, label); b.addEventListener('click', () => { change(); redraw(); }); return b; };
   const search = el('input', { type: 'search', placeholder: '在标题和 UP 主里找', 'aria-label': '筛选视频' });
@@ -96,22 +96,34 @@ const passes = v => (filter.topic === null || v.topics.includes(filter.topic)) &
   && `${v.title} ${v.owner_name}`.toLowerCase().includes(filter.text.trim().toLowerCase());
 
 const uploaderChar = name => (name || 'U').trim().slice(0, 1).toUpperCase();
+const catalogText = (shown, u, filtering) => {
+  if (!filtering && u.total && u.total > u.stored) return `已收录 ${u.stored} / 共 ${u.total} 个视频`;
+  return `${shown} 个视频`;
+};
 function buildUploaders(data, following) {
   const map = new Map();
-  for (const u of data.uploaders || []) map.set(u.id, { ...u, videos: [], total: 0 });
+  for (const u of data.uploaders || []) map.set(u.id, { ...u, stored: u.stored || 0, videos: [] });
   for (const v of data.following) {
-    if (!map.has(v.owner_id)) map.set(v.owner_id, { id: v.owner_id, name: v.owner_name, error: null, refreshing: false, videos: [], total: 0 });
+    if (!map.has(v.owner_id)) map.set(v.owner_id, { id: v.owner_id, name: v.owner_name, error: null, refreshing: false, stored: 0, total: null, complete: true, has_more: false, videos: [] });
     const entry = map.get(v.owner_id);
     if (!entry.name && v.owner_name) entry.name = v.owner_name;
-    entry.total += 1;
+    if (!entry.stored) entry.stored += 1;
   }
   for (const v of following) {
     if (map.has(v.owner_id)) map.get(v.owner_id).videos.push(v);
   }
-  return [...map.values()].map(u => ({ ...u, name: u.name || `UID ${u.id}` }));
+  return [...map.values()].map(u => ({ ...u, name: u.name || `UID ${u.id}`, stored: Math.max(u.stored, u.videos.length) }));
 }
 
-function followingSection(data, following, filtering, none, refresh, dismiss, redraw) {
+function pagerFoot(key, shownCount, totalCount, step, redraw) {
+  if (shownCount >= totalCount) return null;
+  const left = totalCount - shownCount;
+  return el('div', { class: 'more-bar' },
+    el('button', { type: 'button', onclick: () => { filter.pageLimit[key] = shownCount + step; redraw(true); } }, `显示更多（还有 ${left} 个）`),
+    left > step && el('button', { type: 'button', class: 'plain', onclick: () => { filter.pageLimit[key] = totalCount; redraw(true); } }, '全部显示'));
+}
+
+function followingSection(data, following, filtering, none, refresh, loadMore, dismiss, redraw) {
   const uploaders = buildUploaders(data, following);
   if (filter.uploader !== null && !uploaders.some(u => u.id === filter.uploader)) filter.uploader = null;
   const setMode = mode => { filter.homeView = mode; filter.uploader = null; saveHomeView(mode); redraw(true); };
@@ -130,49 +142,65 @@ function followingSection(data, following, filtering, none, refresh, dismiss, re
   const tabs = uploaders.length > 0 && el('div', { class: 'up-tabs', role: 'tablist', 'aria-label': '按 UP 主切换' },
     el('button', { type: 'button', role: 'tab', class: 'up-tab', 'aria-selected': String(filter.uploader === null), onclick: () => pickUploader(null) },
       el('span', { class: 'up-name' }, '全部'), el('span', { class: 'up-count' }, String(following.length))),
-    uploaders.map(u => el('button', {
-      type: 'button', role: 'tab', class: 'up-tab', title: u.error && !u.refreshing ? `${u.name}（${u.error}）` : u.name,
-      'aria-selected': String(filter.uploader === u.id), onclick: () => pickUploader(u.id),
-    }, el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
-      el('span', { class: 'up-name' }, u.name),
-      el('span', { class: 'up-count' }, u.refreshing && !u.videos.length ? '…' : String(u.videos.length)))));
+    uploaders.map(u => {
+      const tip = u.error && !u.refreshing ? `${u.name}（${u.error}）` : (u.total && u.total > u.stored ? `${u.name} · 已收录 ${u.stored} / 共 ${u.total}` : u.name);
+      const countText = u.refreshing && !u.videos.length ? '…' : (!filtering && u.total && u.total > u.stored ? `${u.videos.length}/${u.total}` : String(u.videos.length));
+      return el('button', {
+        type: 'button', role: 'tab', class: 'up-tab', title: tip,
+        'aria-selected': String(filter.uploader === u.id), onclick: () => pickUploader(u.id),
+      }, el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
+        el('span', { class: 'up-name' }, u.name),
+        el('span', { class: 'up-count' }, countText));
+    }));
+
+  const moreBtn = (u, cls = '') => u.has_more && action(u.refreshing ? '正在加载更早视频…' : '加载更早视频', () => loadMore(u.id), cls);
 
   let content;
   if (!uploaders.length && !following.length) {
     content = el('div', { class: 'empty' }, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { class: 'link', href: '#/follows' }, '关注'), ' 添加 UP 主。'));
   } else if (filter.uploader !== null) {
     const active = uploaders.find(u => u.id === filter.uploader);
+    const key = `up:${active.id}`;
+    const limit = filter.pageLimit[key] || 24;
+    const slice = active.videos.slice(0, limit);
     const sub = el('div', { class: 'up-banner' },
       el('span', { class: 'up-dot big', 'aria-hidden': 'true' }, uploaderChar(active.name)),
       el('div', { class: 'grow' }, el('strong', {}, active.name),
-        el('span', { class: 'muted' }, ` · ${active.videos.length} 个视频${active.refreshing ? ' · 正在更新…' : active.error ? ` · ${active.error}` : ''}`)),
+        el('span', { class: 'muted' }, ` · ${catalogText(active.videos.length, active, filtering)}${active.refreshing ? ' · 正在读取…' : active.error ? ` · ${active.error}` : ''}`)),
       el('div', { class: 'row' },
+        moreBtn(active, 'primary'),
         el('a', { class: 'button', href: `https://space.bilibili.com/${active.id}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站主页 ↗'),
         el('button', { type: 'button', onclick: () => pickUploader(null) }, '返回全部')));
     const grid = active.videos.length
-      ? el('div', { class: 'grid' }, active.videos.map(v => card(v, dismiss, { note: day(v.published) })))
+      ? el('div', {}, el('div', { class: 'grid' }, slice.map(v => card(v, dismiss, { note: day(v.published) }))),
+        pagerFoot(key, slice.length, active.videos.length, 24, redraw),
+        active.has_more && slice.length >= active.videos.length && el('div', { class: 'more-bar' }, moreBtn(active)))
       : el('div', { class: 'empty' }, filtering ? '这位 UP 主没有符合筛选条件的视频。' : active.refreshing ? '正在读取这位 UP 主的最新视频…' : active.error || '这位 UP 主暂时还没有可显示的视频。');
     content = el('div', {}, sub, grid);
   } else if (filter.homeView === 'mixed') {
+    const key = 'mixed';
+    const limit = filter.pageLimit[key] || 40;
+    const slice = following.slice(0, limit);
     content = following.length
-      ? el('div', { class: 'grid' }, following.map(v => card(v, dismiss)))
+      ? el('div', {}, el('div', { class: 'grid' }, slice.map(v => card(v, dismiss))), pagerFoot(key, slice.length, following.length, 40, redraw))
       : el('div', { class: 'empty' }, filtering ? none : data.refreshing ? '正在读取最新视频…' : data.refresh_error || '还没有内容。');
   } else {
     const groups = filtering ? uploaders.filter(u => u.videos.length > 0) : uploaders;
     const FOLD = 4;
     content = groups.length ? el('div', { class: 'up-groups' }, groups.map(u => {
       const expanded = filtering || filter.expanded.has(u.id);
-      const shown = expanded ? u.videos : u.videos.slice(0, FOLD);
+      const shown = expanded ? u.videos.slice(0, 24) : u.videos.slice(0, FOLD);
       const more = !filtering && u.videos.length > FOLD;
       return el('div', { class: 'up-group' },
         el('div', { class: 'up-group-head' },
           el('button', { type: 'button', class: 'up-group-title', onclick: () => pickUploader(u.id) },
             el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
             el('strong', {}, u.name),
-            el('span', { class: 'muted' }, `${u.videos.length} 个视频`)),
+            el('span', { class: 'muted' }, catalogText(u.videos.length, u, filtering))),
           u.refreshing ? el('span', { class: 'muted' }, '正在更新…') : u.error ? el('span', { class: 'muted' }, u.error) : null,
           el('div', { class: 'row up-group-actions' },
-            more && el('button', { type: 'button', class: 'plain', onclick: () => { if (filter.expanded.has(u.id)) filter.expanded.delete(u.id); else filter.expanded.add(u.id); redraw(true); } }, expanded ? '收起' : `展开全部 (${u.videos.length})`),
+            moreBtn(u, 'plain'),
+            more && el('button', { type: 'button', class: 'plain', onclick: () => { if (u.videos.length > 24 && !expanded) { pickUploader(u.id); return; } if (filter.expanded.has(u.id)) filter.expanded.delete(u.id); else filter.expanded.add(u.id); redraw(true); } }, expanded ? '收起' : (u.videos.length > 24 ? `查看全部 (${u.videos.length})` : `展开全部 (${u.videos.length})`)),
             el('button', { type: 'button', class: 'plain', onclick: () => pickUploader(u.id) }, '只看 TA'),
             el('a', { class: 'muted link', href: `https://space.bilibili.com/${u.id}`, target: '_blank', rel: 'noopener noreferrer' }, '空间 ↗'))),
         shown.length
@@ -195,6 +223,12 @@ async function homePage(id) {
     draw(chips.contains(document.activeElement));
     return data.refreshing;
   };
+  const loadMore = async uploaderId => {
+    await api(`/api/follows/${uploaderId}/more`, 'POST');
+    toast('已开始读取更早的视频…');
+    poll(show, 2000);
+    await show();
+  };
   const draw = keepChips => {
     if (!keepChips) chips.replaceChildren(filterBar(data.topics, draw));
     const filtering = filter.topic !== null || filter.unseen || filter.text.trim();
@@ -203,11 +237,13 @@ async function homePage(id) {
     const refresh = action(data.refreshing ? '正在更新…' : '检查更新', async () => { await api('/api/refresh', 'POST'); poll(show, 1500); });
     if (data.refreshing) refresh.setAttribute('aria-busy', 'true');
     const [going, following, saved, mine] = [data.continue, data.following, data.saved, data.mine].map(list => list.filter(passes));
+    const mineMore = (data.mine_accounts || []).find(a => a.has_more);
     body.replaceChildren(...[
       going.length ? section('继续看', going, '') : null,
-      followingSection(data, following, filtering, none, refresh, dismiss, draw),
+      followingSection(data, following, filtering, none, refresh, loadMore, dismiss, draw),
       section('我挑的视频', saved, filtering ? none : watchFirst()),
-      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), ' 里绑定自己的 B 站账号，已发布的视频就会显示在这里。')),
+      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), ' 里绑定自己的 B 站账号，已发布的视频就会显示在这里。'),
+        mineMore && action(mineMore.refreshing ? '正在加载…' : '加载更早投稿', () => loadMore(mineMore.id))),
     ].filter(Boolean));
   };
   if (await show()) poll(show, 3000);
@@ -390,7 +426,9 @@ async function followsPage(id) {
     if (!sameRoute(id)) return false;
     list.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map(row => el('div', { class: 'item' },
       el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`),
+        row.total ? el('span', { class: 'muted' }, ` · 已收录 ${row.stored} / 共 ${row.total}`) : (row.stored ? el('span', { class: 'muted' }, ` · ${row.stored} 个视频`) : null),
         el('div', { class: row.error && !row.refreshing ? 'error' : 'muted' }, row.refreshing ? '正在读取视频…' : row.error || `上次更新 ${new Date(row.checked * 1000).toLocaleString('zh-CN')}`)),
+      row.has_more && action('加载更早', async () => { await api(`/api/follows/${row.id}/more`, 'POST'); toast('已开始读取更早的视频…'); if (await show()) poll(show, 2000); }),
       action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何 UP 主。'));
     return rows.some(row => row.refreshing);
   };

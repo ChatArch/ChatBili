@@ -15,12 +15,14 @@ from chatbili.info import VideoInfo
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
   bvid TEXT PRIMARY KEY, title TEXT NOT NULL, cover TEXT, description TEXT, duration INTEGER,
-  published INTEGER, owner_id INTEGER, owner_name TEXT, parts TEXT NOT NULL);
+  published INTEGER, owner_id INTEGER, owner_name TEXT, parts TEXT NOT NULL,
+  hydrated INTEGER DEFAULT 1);
 CREATE INDEX IF NOT EXISTS videos_owner ON videos(owner_id, published);
 CREATE TABLE IF NOT EXISTS saved (
   user TEXT, bvid TEXT, added REAL, PRIMARY KEY (user, bvid));
 CREATE TABLE IF NOT EXISTS uploaders (
-  id INTEGER PRIMARY KEY, name TEXT, checked REAL DEFAULT 0, error TEXT);
+  id INTEGER PRIMARY KEY, name TEXT, checked REAL DEFAULT 0, error TEXT,
+  total INTEGER, next_page INTEGER DEFAULT 2, complete INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS follows (
   user TEXT, uploader INTEGER, mine INTEGER DEFAULT 0, added REAL, PRIMARY KEY (user, uploader));
 CREATE TABLE IF NOT EXISTS progress (
@@ -57,6 +59,20 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        migrations = (
+            ("videos", "hydrated", "INTEGER DEFAULT 1"),
+            ("uploaders", "total", "INTEGER"),
+            ("uploaders", "next_page", "INTEGER DEFAULT 2"),
+            ("uploaders", "complete", "INTEGER DEFAULT 0"),
+        )
+        with self._write() as db:
+            for table, column, spec in migrations:
+                cols = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
 
     def close(self) -> None:
         with self._lock:
@@ -75,18 +91,33 @@ class Store:
         return next(iter(self._all(sql, *args)), None)
 
     # videos -------------------------------------------------------------
-    def put_video(self, info: VideoInfo) -> None:
+    def put_video(self, info: VideoInfo, *, hydrated: bool = True) -> None:
         row = asdict(info)
         row["parts"] = json.dumps(row["parts"], ensure_ascii=False)
+        row["hydrated"] = int(hydrated)
         with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO videos VALUES (:bvid,:title,:cover,:description,:duration,"
-                ":published,:owner_id,:owner_name,:parts)", row)
+            if hydrated:
+                db.execute(
+                    "INSERT OR REPLACE INTO videos (bvid,title,cover,description,duration,published,"
+                    "owner_id,owner_name,parts,hydrated) VALUES (:bvid,:title,:cover,:description,"
+                    ":duration,:published,:owner_id,:owner_name,:parts,:hydrated)", row)
+            else:
+                db.execute(
+                    "INSERT INTO videos (bvid,title,cover,description,duration,published,owner_id,"
+                    "owner_name,parts,hydrated) VALUES (:bvid,:title,:cover,:description,:duration,"
+                    ":published,:owner_id,:owner_name,:parts,0) ON CONFLICT(bvid) DO UPDATE SET "
+                    "title=excluded.title, cover=CASE WHEN excluded.cover!='' THEN excluded.cover ELSE videos.cover END, "
+                    "duration=CASE WHEN videos.hydrated=1 THEN videos.duration ELSE excluded.duration END, "
+                    "published=CASE WHEN excluded.published>0 THEN excluded.published ELSE videos.published END, "
+                    "owner_id=excluded.owner_id, "
+                    "owner_name=CASE WHEN excluded.owner_name!='' THEN excluded.owner_name ELSE videos.owner_name END",
+                    row)
 
     @staticmethod
     def _video(row: dict | None) -> dict | None:
         if row:
             row["parts"] = json.loads(row["parts"])
+            row["hydrated"] = bool(row.get("hydrated", 1))
         return row
 
     def video(self, bvid: str) -> dict | None:
@@ -121,22 +152,58 @@ class Store:
 
     def follows(self, user: str) -> list[dict]:
         return self._all(
-            "SELECT u.*, f.mine FROM follows f JOIN uploaders u ON u.id=f.uploader "
+            "SELECT u.*, f.mine, "
+            "(SELECT COUNT(*) FROM videos v WHERE v.owner_id=u.id) AS stored_count "
+            "FROM follows f JOIN uploaders u ON u.id=f.uploader "
             "WHERE f.user=? ORDER BY f.mine DESC, f.added", user)
 
+    def uploader(self, uploader_id: int) -> dict | None:
+        return self._one("SELECT * FROM uploaders WHERE id=?", uploader_id)
+
     def due_uploaders(self, every: float, retry: float) -> list[int]:
-        """Followed uploaders whose list is old, or whose last attempt failed a while ago."""
+        """Followed uploaders whose list is old, unfinished backfill, or whose last attempt failed."""
         now = time.time()
         return [r["id"] for r in self._all(
             "SELECT id FROM uploaders WHERE id IN (SELECT uploader FROM follows) AND "
-            "checked < CASE WHEN error IS NULL THEN ? ELSE ? END ORDER BY checked", now - every, now - retry)]
+            "checked < CASE WHEN error IS NOT NULL THEN ? WHEN complete=0 THEN ? ELSE ? END "
+            "ORDER BY checked", now - retry, now - retry, now - every)]
 
-    def set_uploader(self, uploader: int, *, name: str | None, error: str | None) -> None:
+    def set_uploader(
+        self,
+        uploader: int,
+        *,
+        name: str | None,
+        error: str | None,
+        total: int | None = None,
+        next_page: int | None = None,
+        complete: bool | None = None,
+    ) -> None:
         with self._write() as db:
-            db.execute("UPDATE uploaders SET name=COALESCE(?,name), checked=?, error=? WHERE id=?",
-                       (name, time.time(), error, uploader))
+            db.execute(
+                "UPDATE uploaders SET name=COALESCE(?,name), checked=?, error=?, "
+                "total=COALESCE(?,total), next_page=COALESCE(?,next_page), "
+                "complete=COALESCE(?,complete) WHERE id=?",
+                (name, time.time(), error, total, next_page,
+                 None if complete is None else int(complete), uploader),
+            )
 
-    def feed(self, user: str, *, mine: bool, limit: int = 200) -> list[dict]:
+    def set_uploader_progress(
+        self,
+        uploader: int,
+        *,
+        name: str | None = None,
+        total: int | None = None,
+        next_page: int | None = None,
+        complete: bool | None = None,
+    ) -> None:
+        with self._write() as db:
+            db.execute(
+                "UPDATE uploaders SET name=COALESCE(?,name), total=COALESCE(?,total), "
+                "next_page=COALESCE(?,next_page), complete=COALESCE(?,complete) WHERE id=?",
+                (name, total, next_page, None if complete is None else int(complete), uploader),
+            )
+
+    def feed(self, user: str, *, mine: bool, limit: int = 2000) -> list[dict]:
         return [self._video(r) for r in self._all(
             "SELECT v.* FROM follows f JOIN videos v ON v.owner_id=f.uploader "
             "WHERE f.user=? AND f.mine=? AND NOT EXISTS (SELECT 1 FROM dismissed d "

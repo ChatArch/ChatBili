@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.testclient import TestClient
 
 from chatbili import download as dl
-from chatbili.info import BiliInfoError, VideoInfo, VideoPart, parse_uploader
+from chatbili.info import BiliBlockedError, BiliInfoError, UploadPage, VideoInfo, VideoPart, _parse_duration, parse_uploader
 from chatbili.web import server, worker as worker_module
 from chatbili.web.events import video_event
 
@@ -123,14 +123,8 @@ def test_failed_download_can_be_retried_and_quota_applies(app, monkeypatch):
 
 
 def test_follow_marks_own_account_and_survives_a_bad_video(app, monkeypatch):
-    def fetch(target):
-        if target.video_id == A:
-            raise BiliInfoError("gone")
-        return info(B)
-
-    monkeypatch.setattr(worker_module, "list_uploads", lambda uploader, limit: [A, B])
-    monkeypatch.setattr(worker_module, "fetch_video", fetch)
-    monkeypatch.setattr(worker_module, "DETAIL_PAUSE", 0)
+    monkeypatch.setattr(worker_module, "fetch_upload_page", lambda uploader, page=1, page_size=30: UploadPage([info(B)], page, page_size, 1))
+    monkeypatch.setattr(worker_module, "PAGE_PAUSE", 0)
     a = client(app, "a")
     a.post("/api/follows", json={"uploader": "https://space.bilibili.com/7/video"})
     app.state.worker.run_refresh(7)
@@ -149,7 +143,7 @@ def test_blocked_uploader_is_retried_later(app):
     assert store.due_uploaders(100, 10) == []
     assert store.due_uploaders(100, -1) == [7]
     assert a.get("/api/home").json()["refresh_error"] == "blocked"
-    store.set_uploader(7, name="up", error=None)
+    store.set_uploader(7, name="up", error=None, complete=True)
     assert store.due_uploaders(100, -1) == []
 
 
@@ -194,18 +188,17 @@ def test_my_space_collects_uploads_history_and_hidden_videos(app):
 
 
 def test_only_videos_after_the_first_look_become_news(app, monkeypatch):
-    sent, uploads, future = [], [A], 4_000_000_000
-    monkeypatch.setattr(worker_module, "list_uploads", lambda uploader, limit: uploads)
-    monkeypatch.setattr(worker_module, "fetch_video",
-                        lambda target: replace(info(target.video_id), published=100 if target.video_id == A else future))
-    monkeypatch.setattr(worker_module, "DETAIL_PAUSE", 0)
+    sent, uploads, future = [], [replace(info(A), published=100)], 4_000_000_000
+    monkeypatch.setattr(worker_module, "fetch_upload_page",
+                        lambda uploader, page=1, page_size=30: UploadPage(list(uploads), page, page_size, len(uploads)))
+    monkeypatch.setattr(worker_module, "PAGE_PAUSE", 0)
     monkeypatch.setattr(worker_module, "send", lambda command, video: sent.append(video["bvid"]))
     a, b, worker = client(app, "a"), client(app, "b"), app.state.worker
     worker.event_command = "chatevent"
     a.post("/api/follows", json={"uploader": "7"})
     worker.run_refresh(7)
     assert a.get("/api/news").json() == []
-    uploads.insert(0, B)
+    uploads.insert(0, replace(info(B), published=future))
     for _ in range(2):
         worker.run_refresh(7)
         worker.send_events()
@@ -327,3 +320,53 @@ def test_optional_theme_directory_serving_and_safety(tmp_path):
     real_app = server.create_app(settings, start_worker=False)
     login_html = TestClient(real_app).get("/auth/").text
     assert "/theme/login-theme.css" in login_html
+
+
+def test_paginated_backfill_resumes_after_block_and_hydrates_on_detail(app, monkeypatch):
+    assert _parse_duration("05:45") == 345
+    assert _parse_duration("1:02:03") == 3723
+    c1, c2, c3 = "BV1aa1111111", "BV1aa2222222", "BV1aa3333333"
+    pages = {
+        1: UploadPage([replace(info(c1, parts=1), published=300)], 1, 1, 3),
+        2: UploadPage([replace(info(c2, parts=1), published=200)], 2, 1, 3),
+        3: UploadPage([replace(info(c3, parts=1), published=100)], 3, 1, 3),
+    }
+    calls = []
+    fail_p3 = True
+
+    def fake_page(uploader, page=1, page_size=30):
+        calls.append(page)
+        if page == 3 and fail_p3:
+            raise BiliBlockedError("412")
+        return pages[page]
+
+    monkeypatch.setattr(worker_module, "fetch_upload_page", fake_page)
+    monkeypatch.setattr(worker_module, "PAGE_PAUSE", 0)
+    a = client(app, "a")
+    a.post("/api/follows", json={"uploader": "7"})
+
+    # First pass hits 412 on page 3, but pages 1 & 2 are already persisted and next_page=3
+    with pytest.raises(BiliBlockedError):
+        app.state.worker.run_refresh(7, backfill_pages=3)
+    home = a.get("/api/home").json()
+    assert [v["bvid"] for v in home["following"]] == [c1, c2]
+    assert home["uploaders"][0]["total"] == 3 and home["uploaders"][0]["has_more"] is True
+
+    # Load-more endpoint queues older_only backfill, resumes directly at page 3 without re-fetching page 1
+    assert a.post("/api/follows/999/more").status_code == 404
+    assert a.post("/api/follows/7/more").status_code == 200
+    fail_p3 = False
+    calls.clear()
+    app.state.worker.run_refresh(7, backfill_pages=3, older_only=True)
+    assert calls == [3]
+    home = a.get("/api/home").json()
+    assert [v["bvid"] for v in home["following"]] == [c1, c2, c3]
+    assert home["uploaders"][0]["complete"] is True and home["uploaders"][0]["has_more"] is False
+
+    # Opening video detail hydrates full multi-part info; summary refresh later must not clobber parts
+    monkeypatch.setattr(server, "fetch_video", lambda target: info(c1, parts=3))
+    detail = a.get(f"/api/videos/{c1}").json()
+    assert len(detail["parts"]) == 3
+    app.state.store.put_video(replace(info(c1, parts=1), title="updated"), hydrated=False)
+    after = app.state.store.video(c1)
+    assert after["title"] == "updated" and len(after["parts"]) == 3 and after["hydrated"] is True

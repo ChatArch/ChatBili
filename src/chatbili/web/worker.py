@@ -1,4 +1,4 @@
-"""Background work: cache downloads and uploader refreshes."""
+"""Background work: cache downloads and paginated uploader refreshes."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import threading
 import time
 from pathlib import Path
 
-from chatbili.download import VideoTarget, download_video
-from chatbili.info import BiliBlockedError, BiliInfoError, fetch_video, list_uploads
+from chatbili.download import download_video
+from chatbili.info import BiliBlockedError, BiliInfoError, fetch_upload_page
 from chatbili.web.events import send
 from chatbili.web.store import Store
 
@@ -17,10 +17,12 @@ log = logging.getLogger("chatbili.web")
 REFRESH_EVERY = 3 * 3600
 RETRY_AFTER = 20 * 60
 SWEEP_EVERY = 10 * 60
-DETAIL_PAUSE = 2  # seconds between two video lookups
-OWN_UPLOADS = 30  # one page of Bilibili's list, for accounts marked as the user's own
+PAGE_SIZE = 30
+PAGE_PAUSE = 4  # seconds between consecutive space pages, gentle on Bilibili
+AUTO_BACKFILL_PAGES = 4  # extra older pages per pass (up to 150 videos/pass)
+LOAD_MORE_PAGES = 5  # extra older pages per explicit user "load more" click
 EVENT_MAX_AGE = 2 * 86400  # older unsent events are not worth announcing
-PAUSE = 10  # seconds between two uploaders
+PAUSE = 8  # seconds between two uploaders
 
 
 class Worker:
@@ -31,7 +33,7 @@ class Worker:
         self._stop = threading.Event()
         self._download = threading.Event()
         self._refresh = threading.Event()
-        self._pending: dict[int, None] = {}
+        self._pending: dict[int, tuple[int, bool]] = {}  # uploader_id -> (older_page_budget, older_only)
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -87,9 +89,18 @@ class Worker:
             self.remove_files(bvid, page)
 
     # refreshes ----------------------------------------------------------------
-    def refresh(self, uploader_ids: list[int]) -> None:
+    def refresh(self, uploader_ids: list[int], *, backfill_pages: int = AUTO_BACKFILL_PAGES) -> None:
         with self._lock:
-            self._pending.update(dict.fromkeys(uploader_ids))
+            for uid in uploader_ids:
+                prev_budget, _ = self._pending.get(uid, (0, False))
+                self._pending[uid] = (max(prev_budget, backfill_pages), False)
+        self._refresh.set()
+
+    def load_more(self, uploader_id: int, *, pages: int = LOAD_MORE_PAGES) -> None:
+        """Prioritize fetching older archive pages for one uploader."""
+        with self._lock:
+            prev_budget, _ = self._pending.pop(uploader_id, (0, True))
+            self._pending = {uploader_id: (max(prev_budget, pages), True), **self._pending}
         self._refresh.set()
 
     def refreshing(self) -> set[int]:
@@ -100,6 +111,7 @@ class Worker:
         while not self._stop.is_set():
             with self._lock:
                 uploader = next(iter(self._pending), None)
+                budget, older_only = self._pending.get(uploader, (AUTO_BACKFILL_PAGES, False)) if uploader is not None else (0, False)
             if uploader is None:
                 if not self._refresh.wait(SWEEP_EVERY):
                     self.refresh(self.store.due_uploaders(REFRESH_EVERY, RETRY_AFTER))
@@ -107,7 +119,7 @@ class Worker:
                 continue
             blocked = False
             try:
-                self.run_refresh(uploader)
+                self.run_refresh(uploader, backfill_pages=budget, older_only=older_only)
             except BiliBlockedError as exc:
                 blocked = True
                 self.store.set_uploader(uploader, name=None, error=str(exc))
@@ -134,32 +146,57 @@ class Worker:
                 return
             self.store.mark_sent(video["bvid"])
 
-    def run_refresh(self, uploader: int) -> None:
+    def _store_page(self, uploader: int, videos, *, check_news: bool, baseline: float | None) -> str | None:
+        name = None
+        for video in videos:
+            self.store.put_video(video, hydrated=False)
+            if video.owner_id == uploader:
+                name = name or video.owner_name or None
+                if check_news and baseline is not None and video.published > baseline:
+                    self.store.add_news(uploader, video.bvid)
+        return name
+
+    def run_refresh(self, uploader: int, *, backfill_pages: int = AUTO_BACKFILL_PAGES, older_only: bool = False) -> None:
         name = error = None
-        started, baseline = time.time(), self.store.baseline(uploader)
+        started = time.time()
+        baseline = self.store.baseline(uploader)
+        row = self.store.uploader(uploader) or {}
+        next_page = max(2, int(row.get("next_page") or 2))
+        complete = bool(row.get("complete"))
+        total = row.get("total")
         try:
-            for bvid in list_uploads(uploader, OWN_UPLOADS if self.store.is_mine(uploader) else 12):
-                known = self.store.video(bvid)
-                if known is None:
-                    if self._stop.wait(DETAIL_PAUSE):
-                        return
-                    try:
-                        info = fetch_video(VideoTarget(bvid))
-                    except BiliBlockedError:
-                        raise  # videos stored so far are kept
-                    except BiliInfoError as exc:
-                        error = str(exc)[:300]
-                        continue
-                    self.store.put_video(info)
-                    known = {"owner_id": info.owner_id, "owner_name": info.owner_name, "published": info.published}
-                if known["owner_id"] == uploader:
-                    name = name or known["owner_name"]
-                    if baseline is not None and known["published"] > baseline:
-                        self.store.add_news(uploader, bvid)
+            skip_first = older_only and total is not None and not complete
+            if not skip_first:
+                # Always read page 1 first so newest uploads and news arrive immediately.
+                first = fetch_upload_page(uploader, page=1, page_size=PAGE_SIZE)
+                name = self._store_page(uploader, first.videos, check_news=True, baseline=baseline) or name
+                total = first.total
+                if first.page_size >= total or not first.videos:
+                    complete = True
+                    next_page = 2
+                self.store.set_uploader_progress(
+                    uploader, name=name, total=total, next_page=next_page, complete=complete
+                )
+                self.store.set_baseline(uploader, started)
+
+            # Gently backfill older archive pages from resumable `next_page` cursor.
+            fetched_older = 0
+            while not complete and fetched_older < backfill_pages:
+                if (not skip_first or fetched_older > 0) and self._stop.wait(PAGE_PAUSE):
+                    return
+                older = fetch_upload_page(uploader, page=next_page, page_size=PAGE_SIZE)
+                name = self._store_page(uploader, older.videos, check_news=False, baseline=baseline) or name
+                total = older.total
+                fetched_older += 1
+                if not older.videos or next_page * older.page_size >= total:
+                    complete = True
+                else:
+                    next_page += 1
+                self.store.set_uploader_progress(
+                    uploader, name=name, total=total, next_page=next_page, complete=complete
+                )
         except BiliBlockedError:
             raise
         except BiliInfoError as exc:
             error = str(exc)[:300]
-        if error is None:
-            self.store.set_baseline(uploader, started)
-        self.store.set_uploader(uploader, name=name, error=error)
+        self.store.set_uploader(uploader, name=name, error=error, total=total, next_page=next_page, complete=complete)
