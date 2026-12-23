@@ -34,6 +34,7 @@ class Worker:
         self._download = threading.Event()
         self._refresh = threading.Event()
         self._pending: dict[int, tuple[int, bool]] = {}  # uploader_id -> (older_page_budget, older_only)
+        self._active: set[int] = set()
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -105,13 +106,15 @@ class Worker:
 
     def refreshing(self) -> set[int]:
         with self._lock:
-            return set(self._pending)
+            return set(self._pending) | self._active.copy()
 
     def _refresh_loop(self) -> None:
         while not self._stop.is_set():
             with self._lock:
                 uploader = next(iter(self._pending), None)
-                budget, older_only = self._pending.get(uploader, (AUTO_BACKFILL_PAGES, False)) if uploader is not None else (0, False)
+                budget, older_only = self._pending.pop(uploader) if uploader is not None else (0, False)
+                if uploader is not None:
+                    self._active.add(uploader)
             if uploader is None:
                 if not self._refresh.wait(SWEEP_EVERY):
                     self.refresh(self.store.due_uploaders(REFRESH_EVERY, RETRY_AFTER))
@@ -128,7 +131,7 @@ class Worker:
                 self.store.set_uploader(uploader, name=None, error=str(exc)[:300])
             self.send_events()
             with self._lock:
-                self._pending.pop(uploader, None)
+                self._active.discard(uploader)
                 if blocked:  # the periodic sweep picks up the rest later
                     self._pending.clear()
                 more = bool(self._pending)
