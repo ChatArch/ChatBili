@@ -172,12 +172,13 @@ def import_batch(
     list_id: str,
     entries: Iterable[BatchEntry],
     *,
-    fetcher: Callable[[VideoTarget], VideoInfo] = fetch_video,
+    fetcher: Callable[[VideoTarget], VideoInfo] | None = None,
     min_duration: int | None = None,
     max_duration: int | None = None,
     pause: float = 0.25,
 ) -> BatchResult:
     """Hydrate (when needed), filter, and add candidate videos into a pick list."""
+    resolve = fetcher or fetch_video
     added: list[dict] = []
     skipped: list[dict] = []
     errors: list[dict] = []
@@ -195,7 +196,7 @@ def import_batch(
             if fetched_any and pause > 0:
                 time.sleep(pause)
             try:
-                info = fetcher(target)
+                info = resolve(target)
                 fetched_any = True
             except BiliInfoError as exc:
                 errors.append({"target": entry.target, "error": str(exc)})
