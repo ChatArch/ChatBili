@@ -79,7 +79,9 @@ function card(video, onDismiss, { label = '不感兴趣', page, note } = {}) {
 const section = (title, videos, empty, extra, onDismiss) => el('section', {}, el('div', { class: 'head' }, el('h2', {}, title), extra),
   videos.length ? el('div', { class: 'grid' }, videos.map(video => card(video, onDismiss))) : el('div', { class: 'empty' }, empty));
 
-const filter = { topic: null, text: '', unseen: false };
+const loadHomeView = () => { try { return localStorage.getItem('chatbili.homeView') === 'mixed' ? 'mixed' : 'grouped'; } catch { return 'grouped'; } };
+const saveHomeView = value => { try { localStorage.setItem('chatbili.homeView', value); } catch { /* ignore */ } };
+const filter = { topic: null, text: '', unseen: false, uploader: null, homeView: loadHomeView(), expanded: new Set() };
 function filterBar(topics, redraw) {
   const chip = (label, on, change) => { const b = el('button', { type: 'button', 'aria-pressed': String(on) }, label); b.addEventListener('click', () => { change(); redraw(); }); return b; };
   const search = el('input', { type: 'search', placeholder: '在标题和 UP 主里找', 'aria-label': '筛选视频' });
@@ -92,6 +94,94 @@ function filterBar(topics, redraw) {
 }
 const passes = v => (filter.topic === null || v.topics.includes(filter.topic)) && (!filter.unseen || !v.done)
   && `${v.title} ${v.owner_name}`.toLowerCase().includes(filter.text.trim().toLowerCase());
+
+const uploaderChar = name => (name || 'U').trim().slice(0, 1).toUpperCase();
+function buildUploaders(data, following) {
+  const map = new Map();
+  for (const u of data.uploaders || []) map.set(u.id, { ...u, videos: [], total: 0 });
+  for (const v of data.following) {
+    if (!map.has(v.owner_id)) map.set(v.owner_id, { id: v.owner_id, name: v.owner_name, error: null, refreshing: false, videos: [], total: 0 });
+    const entry = map.get(v.owner_id);
+    if (!entry.name && v.owner_name) entry.name = v.owner_name;
+    entry.total += 1;
+  }
+  for (const v of following) {
+    if (map.has(v.owner_id)) map.get(v.owner_id).videos.push(v);
+  }
+  return [...map.values()].map(u => ({ ...u, name: u.name || `UID ${u.id}` }));
+}
+
+function followingSection(data, following, filtering, none, refresh, dismiss, redraw) {
+  const uploaders = buildUploaders(data, following);
+  if (filter.uploader !== null && !uploaders.some(u => u.id === filter.uploader)) filter.uploader = null;
+  const setMode = mode => { filter.homeView = mode; filter.uploader = null; saveHomeView(mode); redraw(true); };
+  const pickUploader = uid => { filter.uploader = uid; redraw(true); };
+
+  const modeSwitch = uploaders.length > 0 && el('div', { class: 'seg', role: 'group', 'aria-label': '首页关注展示方式' },
+    el('button', { type: 'button', 'aria-pressed': String(filter.uploader === null && filter.homeView === 'grouped'), onclick: () => setMode('grouped') }, '按 UP 主'),
+    el('button', { type: 'button', 'aria-pressed': String(filter.uploader === null && filter.homeView === 'mixed'), onclick: () => setMode('mixed') }, '全部混合'));
+
+  const head = el('div', { class: 'head' }, el('h2', {}, '关注的 UP 主'), modeSwitch,
+    el('div', { class: 'row' }, [
+      !data.refreshing && data.refresh_error && following.length ? el('span', { class: 'muted' }, '部分 UP 主未能更新') : null,
+      data.hidden_count ? el('span', { class: 'muted' }, `屏蔽了 ${data.hidden_count} 个`) : null,
+    ].filter(Boolean), refresh));
+
+  const tabs = uploaders.length > 0 && el('div', { class: 'up-tabs', role: 'tablist', 'aria-label': '按 UP 主切换' },
+    el('button', { type: 'button', role: 'tab', class: 'up-tab', 'aria-selected': String(filter.uploader === null), onclick: () => pickUploader(null) },
+      el('span', { class: 'up-name' }, '全部'), el('span', { class: 'up-count' }, String(following.length))),
+    uploaders.map(u => el('button', {
+      type: 'button', role: 'tab', class: 'up-tab', title: u.error && !u.refreshing ? `${u.name}（${u.error}）` : u.name,
+      'aria-selected': String(filter.uploader === u.id), onclick: () => pickUploader(u.id),
+    }, el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
+      el('span', { class: 'up-name' }, u.name),
+      el('span', { class: 'up-count' }, u.refreshing && !u.videos.length ? '…' : String(u.videos.length)))));
+
+  let content;
+  if (!uploaders.length && !following.length) {
+    content = el('div', { class: 'empty' }, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { class: 'link', href: '#/follows' }, '关注'), ' 添加 UP 主。'));
+  } else if (filter.uploader !== null) {
+    const active = uploaders.find(u => u.id === filter.uploader);
+    const sub = el('div', { class: 'up-banner' },
+      el('span', { class: 'up-dot big', 'aria-hidden': 'true' }, uploaderChar(active.name)),
+      el('div', { class: 'grow' }, el('strong', {}, active.name),
+        el('span', { class: 'muted' }, ` · ${active.videos.length} 个视频${active.refreshing ? ' · 正在更新…' : active.error ? ` · ${active.error}` : ''}`)),
+      el('div', { class: 'row' },
+        el('a', { class: 'button', href: `https://space.bilibili.com/${active.id}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站主页 ↗'),
+        el('button', { type: 'button', onclick: () => pickUploader(null) }, '返回全部')));
+    const grid = active.videos.length
+      ? el('div', { class: 'grid' }, active.videos.map(v => card(v, dismiss, { note: day(v.published) })))
+      : el('div', { class: 'empty' }, filtering ? '这位 UP 主没有符合筛选条件的视频。' : active.refreshing ? '正在读取这位 UP 主的最新视频…' : active.error || '这位 UP 主暂时还没有可显示的视频。');
+    content = el('div', {}, sub, grid);
+  } else if (filter.homeView === 'mixed') {
+    content = following.length
+      ? el('div', { class: 'grid' }, following.map(v => card(v, dismiss)))
+      : el('div', { class: 'empty' }, filtering ? none : data.refreshing ? '正在读取最新视频…' : data.refresh_error || '还没有内容。');
+  } else {
+    const groups = filtering ? uploaders.filter(u => u.videos.length > 0) : uploaders;
+    const FOLD = 4;
+    content = groups.length ? el('div', { class: 'up-groups' }, groups.map(u => {
+      const expanded = filtering || filter.expanded.has(u.id);
+      const shown = expanded ? u.videos : u.videos.slice(0, FOLD);
+      const more = !filtering && u.videos.length > FOLD;
+      return el('div', { class: 'up-group' },
+        el('div', { class: 'up-group-head' },
+          el('button', { type: 'button', class: 'up-group-title', onclick: () => pickUploader(u.id) },
+            el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
+            el('strong', {}, u.name),
+            el('span', { class: 'muted' }, `${u.videos.length} 个视频`)),
+          u.refreshing ? el('span', { class: 'muted' }, '正在更新…') : u.error ? el('span', { class: 'muted' }, u.error) : null,
+          el('div', { class: 'row up-group-actions' },
+            more && el('button', { type: 'button', class: 'plain', onclick: () => { if (filter.expanded.has(u.id)) filter.expanded.delete(u.id); else filter.expanded.add(u.id); redraw(true); } }, expanded ? '收起' : `展开全部 (${u.videos.length})`),
+            el('button', { type: 'button', class: 'plain', onclick: () => pickUploader(u.id) }, '只看 TA'),
+            el('a', { class: 'muted link', href: `https://space.bilibili.com/${u.id}`, target: '_blank', rel: 'noopener noreferrer' }, '空间 ↗'))),
+        shown.length
+          ? el('div', { class: 'grid' }, shown.map(v => card(v, dismiss, { note: day(v.published) })))
+          : el('div', { class: 'empty' }, u.refreshing ? '正在读取最新视频…' : u.error || '暂时还没有视频。'));
+    })) : el('div', { class: 'empty' }, filtering ? none : '还没有内容。');
+  }
+  return el('section', {}, head, tabs, content);
+}
 
 const watchFirst = () => el('span', {}, '在上方粘贴 BV 号或链接，视频就会放到这里。');
 async function homePage(id) {
@@ -115,9 +205,9 @@ async function homePage(id) {
     const [going, following, saved, mine] = [data.continue, data.following, data.saved, data.mine].map(list => list.filter(passes));
     body.replaceChildren(...[
       going.length ? section('继续看', going, '') : null,
-      section('关注的 UP 主', following, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { href: '#/follows' }, '关注'), ' 添加 UP 主。'), el('div', { class: 'row' }, [!data.refreshing && data.refresh_error && following.length ? el('span', { class: 'muted' }, '部分 UP 主未能更新') : null, data.hidden_count ? el('span', { class: 'muted' }, `屏蔽了 ${data.hidden_count} 个`) : null].filter(Boolean), refresh), dismiss),
+      followingSection(data, following, filtering, none, refresh, dismiss, draw),
       section('我挑的视频', saved, filtering ? none : watchFirst()),
-      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { href: '#/follows' }, '关注'), ' 里把自己的账号标为“我的账号”，已发布的视频就会显示在这里。')),
+      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), ' 里绑定自己的 B 站账号，已发布的视频就会显示在这里。')),
     ].filter(Boolean));
   };
   if (await show()) poll(show, 3000);
@@ -148,7 +238,7 @@ function spaceSettings(data, show) {
   const name = el('input', { type: 'text', 'aria-label': '昵称', maxlength: 40, required: true }); name.value = me.display_name || '';
   const uid = el('input', { type: 'text', 'aria-label': 'B 站 UID', placeholder: 'UID 或空间链接（space.bilibili.com/…）', required: true });
   return [
-    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '填 UID 就能绑定，不用登录 B 站，可以绑定多个。它们的公开投稿会显示在“投稿”里。'),
+    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '在这里管理自己的 B 站账号（当前填 UID 只读公开投稿，后续可接入 B 站扫码鉴权）。公开投稿会显示在“投稿”和首页“我的投稿”里。'),
       form(el('form', { class: 'inline' }, uid, el('button', { class: 'primary' }, '绑定')), async () => { await api('/api/follows', 'POST', { uploader: uid.value, mine: true }); await show(); toast('已绑定，正在读取投稿'); poll(() => show(true), 3000); }),
       data.accounts.length ? el('div', { class: 'list' }, data.accounts.map(a => el('div', { class: 'item' },
         el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`), el('div', { class: a.error && !a.refreshing ? 'error' : 'muted' }, a.refreshing ? '正在读取投稿…' : a.error || `UID ${a.id}`)),
@@ -294,22 +384,25 @@ async function watchPage(id, bvid, pageText) {
 // ---------- follows ----------
 async function followsPage(id) {
   const input = el('input', { type: 'text', 'aria-label': 'UP 主', placeholder: 'UP 主的 UID 或空间链接', required: true });
-  const mine = el('input', { type: 'checkbox' });
   const list = el('div');
   const show = async () => {
-    const rows = await api('/api/follows');
+    const rows = (await api('/api/follows')).filter(row => !row.mine);
     if (!sameRoute(id)) return false;
     list.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map(row => el('div', { class: 'item' },
-      el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`), row.mine ? el('span', { class: 'muted' }, ' · 我的账号') : null,
+      el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`),
         el('div', { class: row.error && !row.refreshing ? 'error' : 'muted' }, row.refreshing ? '正在读取视频…' : row.error || `上次更新 ${new Date(row.checked * 1000).toLocaleString('zh-CN')}`)),
-      action(row.mine ? '取消我的账号' : '标为我的账号', async () => { await api('/api/follows', 'POST', { uploader: String(row.id), mine: !row.mine }); await show(); }),
-      action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何人。'));
+      action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何 UP 主。'));
     return rows.some(row => row.refreshing);
   };
-  main.replaceChildren(el('h1', {}, '关注'), form(el('form', { class: 'inline' }, input, el('label', { class: 'check' }, mine, '这是我的账号'), el('button', { class: 'primary' }, '添加')), async () => {
-    await api('/api/follows', 'POST', { uploader: input.value, mine: mine.checked });
-    input.value = ''; mine.checked = false; if (await show()) poll(show, 2000);
-  }), list);
+  main.replaceChildren(
+    el('h1', {}, '关注'),
+    el('p', { class: 'muted' }, '这里只管理你关注的 UP 主；绑定自己的 B 站账号请前往 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), '。'),
+    form(el('form', { class: 'inline' }, input, el('button', { class: 'primary' }, '添加')), async () => {
+      await api('/api/follows', 'POST', { uploader: input.value, mine: false });
+      input.value = ''; if (await show()) poll(show, 2000);
+    }),
+    list,
+  );
   if (await show()) poll(show, 2000);
 }
 

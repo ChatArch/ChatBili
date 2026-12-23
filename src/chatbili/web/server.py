@@ -31,6 +31,16 @@ Page = Annotated[int, PathParam(ge=1)]
 DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
 COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+THEME_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+}
+THEME_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_COVER = 10 * 1024**2
 
 
@@ -93,7 +103,23 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
     store = Store(settings.home / "chatbili.sqlite3")
     worker = Worker(store, settings.home / "cache", settings.event_command)
     drafts_dir = settings.home / "drafts"
+    theme_dir = settings.home / "theme"
     quota = int(settings.quota_gb * 1024**3)
+
+    def theme_file(name: str) -> Path | None:
+        if not THEME_NAME.fullmatch(name):
+            return None
+        if Path(name).suffix.lower() not in THEME_TYPES:
+            return None
+        candidate = theme_dir / name
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(theme_dir.resolve(strict=True))
+        except (OSError, ValueError):
+            return None
+        return resolved
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -109,9 +135,12 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         from chatlogin.managed_web import create_managed_auth
         from chatlogin.ui import LoginUI
 
+        login_css = "/theme/login-theme.css" if theme_file("login-theme.css") else None
+        login_logo = "/theme/brand-emblem.webp" if theme_file("brand-emblem.webp") else None
         auth = create_managed_auth(
             instance=settings.login_instance, origin=settings.origin, home=settings.home / "accounts",
-            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal"),
+            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal",
+                       stylesheet_url=login_css, logo_url=login_logo),
             allow_insecure_loopback=settings.origin.startswith(("http://127.0.0.1", "http://localhost")))
     app.include_router(auth.router)
 
@@ -148,13 +177,28 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
                 "resume": {"page": latest["page"], "position": latest["position"]} if latest else None})
         return result
 
+    def render_index() -> str:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        head_extras = []
+        if theme_file("favicon-32.png"):
+            head_extras.append('<link rel="icon" type="image/png" sizes="32x32" href="/theme/favicon-32.png">')
+        if theme_file("apple-touch-icon.png"):
+            head_extras.append('<link rel="apple-touch-icon" sizes="180x180" href="/theme/apple-touch-icon.png">')
+        if theme_file("site-theme.css"):
+            head_extras.append('<link rel="stylesheet" href="/theme/site-theme.css">')
+        if head_extras:
+            html = html.replace("</head>", "\n".join(head_extras) + "\n</head>", 1)
+        if theme_file("site-banner-light.webp") or theme_file("site-banner-dark.webp"):
+            html = html.replace("<body>", '<body>\n<div class="hero-banner" aria-hidden="true"></div>', 1)
+        return html
+
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
         try:
             await auth.current_user(request)
         except HTTPException:
             return RedirectResponse("/auth/?next=/", status_code=303)
-        return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(render_index())
 
     @app.get("/static/{name:path}")
     def static(name: str) -> Response:
@@ -165,6 +209,28 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         media = mimetypes.guess_type(name)[0] or "application/octet-stream"
         return Response(allowed[name].read_bytes(), media_type=media, headers={"Cache-Control": "no-cache"})
 
+    @app.get("/theme/{name}")
+    def theme_asset(name: str) -> Response:
+        path = theme_file(name)
+        if path is None:
+            raise HTTPException(404)
+        return Response(
+            path.read_bytes(),
+            media_type=THEME_TYPES[path.suffix.lower()],
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        path = theme_file("favicon.ico")
+        if path is None:
+            raise HTTPException(404)
+        return Response(
+            path.read_bytes(),
+            media_type=THEME_TYPES[".ico"],
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "version": __version__}
@@ -172,6 +238,7 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
     @app.get("/api/home")
     def home(user: Reader) -> dict:
         follows = store.follows(user)
+        busy = worker.refreshing()
         hidden = [w for t in store.topics(user) if t["hide"] for w in t["words"]]
         feed = store.feed(user, mine=False)
         shown = [v for v in feed if not matches(v, hidden)]
@@ -183,11 +250,13 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             "continue": [c for c in cards(user, started) if not c["done"]][:8],
             "saved": cards(user, store.saved(user)),
             "following": cards(user, shown),
+            "uploaders": [{"id": f["id"], "name": f["name"], "error": f["error"], "refreshing": f["id"] in busy}
+                          for f in follows if not f["mine"]],
             "hidden_count": len(feed) - len(shown),
             "topics": store.topics(user),
             "mine": cards(user, store.feed(user, mine=True)),
             "refresh_error": next((f["error"] for f in follows if f["error"]), None),
-            "refreshing": bool(worker.refreshing() & {f["id"] for f in follows}),
+            "refreshing": bool(busy & {f["id"] for f in follows}),
         }
 
     @app.get("/api/me")

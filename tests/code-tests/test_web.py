@@ -271,3 +271,59 @@ def test_parse_uploader(raw):
 def test_parse_uploader_rejects_other_input(raw):
     with pytest.raises(ValueError):
         parse_uploader(raw)
+
+
+def test_home_includes_followed_uploaders_excluding_mine(app):
+    a = client(app, "a")
+    a.post("/api/follows", json={"uploader": "7", "mine": True})
+    a.post("/api/follows", json={"uploader": "9", "mine": False})
+    a.post("/api/follows", json={"uploader": "11", "mine": False})
+    app.state.store.set_uploader(9, name="闪客", error=None)
+    app.state.store.set_uploader(11, name="钰子一", error="blocked")
+    home = a.get("/api/home").json()
+    assert [(u["id"], u["name"], u["error"]) for u in home["uploaders"]] == [
+        (9, "闪客", None),
+        (11, "钰子一", "blocked"),
+    ]
+
+
+def test_optional_theme_directory_serving_and_safety(tmp_path):
+    settings = server.Settings(home=tmp_path, origin="http://127.0.0.1:1")
+    plain_app = server.create_app(settings, auth=FakeAuth(), start_worker=False)
+    plain = client(plain_app, "a")
+    assert "/theme/site-theme.css" not in plain.get("/").text
+    assert plain.get("/theme/site-theme.css").status_code == 404
+    assert plain.get("/favicon.ico").status_code == 404
+
+    theme = tmp_path / "theme"
+    theme.mkdir()
+    (theme / "site-theme.css").write_text("body{color:blue}", encoding="utf-8")
+    (theme / "login-theme.css").write_text(".page{background:black}", encoding="utf-8")
+    (theme / "site-banner-light.webp").write_bytes(b"RIFF")
+    (theme / "favicon-32.png").write_bytes(b"\x89PNG")
+    (theme / "apple-touch-icon.png").write_bytes(b"\x89PNG")
+    (theme / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    (theme / "secret.txt").write_text("nope", encoding="utf-8")
+    secret = tmp_path / "outside.css"
+    secret.write_text("leak", encoding="utf-8")
+    (theme / "link.css").symlink_to(secret)
+
+    themed_app = server.create_app(settings, auth=FakeAuth(), start_worker=False)
+    themed = client(themed_app, "a")
+    html = themed.get("/").text
+    assert '/theme/site-theme.css' in html
+    assert '/theme/favicon-32.png' in html
+    assert '/theme/apple-touch-icon.png' in html
+    assert 'class="hero-banner"' in html
+
+    anon = TestClient(themed_app)
+    r_css = anon.get("/theme/site-theme.css")
+    assert r_css.status_code == 200 and r_css.headers["x-content-type-options"] == "nosniff"
+    assert anon.get("/favicon.ico").status_code == 200
+    assert anon.get("/theme/secret.txt").status_code == 404
+    assert anon.get("/theme/link.css").status_code == 404
+    assert anon.get("/theme/..%2Foutside.css").status_code == 404
+
+    real_app = server.create_app(settings, start_worker=False)
+    login_html = TestClient(real_app).get("/auth/").text
+    assert "/theme/login-theme.css" in login_html
