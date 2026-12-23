@@ -33,6 +33,9 @@ def test_tree_option_prints_registered_cli_tree_with_signatures(monkeypatch):
         "├── --version  # Show the version and exit.\n"
         "├── --tree  # Print the registered CLI tree and exit.\n"
         "├── --tree-brief  # Print the registered CLI tree without parameter signatures and exit.\n"
+        "├── download [TARGET] [--output-dir OUTPUT-DIR] [--page PAGE] [--quality QUALITY]"
+        " [--audio-only] [--danmaku] [--cookies-from-browser COOKIES-FROM-BROWSER]"
+        " [--interactive]  # Download a Bilibili video by BV id, av id, or link.\n"
         "└── inspect <ITEM> [--format OUTPUT-FORMAT]  # Inspect an item.\n"
     )
 
@@ -48,5 +51,6 @@ def test_tree_brief_omits_signatures_but_keeps_commands_and_descriptions(monkeyp
         "├── --version  # Show the version and exit.\n"
         "├── --tree  # Print the registered CLI tree and exit.\n"
         "├── --tree-brief  # Print the registered CLI tree without parameter signatures and exit.\n"
+        "├── download  # Download a Bilibili video by BV id, av id, or link.\n"
         "└── inspect  # Inspect an item.\n"
     )

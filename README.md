@@ -42,6 +42,19 @@ python -m pytest -q
 python -m build
 ```
 
+## 下载视频
+
+```bash
+chatbili download BV17x411w7KC              # 下载全部分 P 到当前目录
+chatbili download BV17x411w7KC -p 2 -q 720  # 只下第 2 P，最高 720p
+chatbili download BV17x411w7KC --audio-only # 只下音频
+chatbili download BV17x411w7KC --danmaku    # 同时保存弹幕 XML
+```
+
+也可以传 av 号、视频链接（`?p=N` 会选中该分 P）或 b23.tv 短链；`-o` 指定输出目录。文件路径输出到 stdout，进度输出到 stderr。
+
+未登录时 B 站只提供较低的清晰度。需要更高清晰度时，用 `--cookies-from-browser chrome` 读取本机浏览器的登录态；ChatBili 不保存也不输出 cookie。请只下载你有权使用的内容。
+
 ## 命令行规范
 
 这个模板默认依赖 `chatstyle>=0.2.0,<0.3.0` 和 `chatenv>=0.2.10,<0.3.0`，新增命令应优先使用：
