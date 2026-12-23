@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.7 - 2026-12-24
+
+### Fixed
+
+- Added `referrerpolicy="strict-origin-when-cross-origin"` and `danmakuClosed` to the online Bilibili player `<iframe>` (plus absolute inset sizing on `.player iframe`), fixing mobile Safari / iOS WebKit rendering a blank black player when `<meta name="referrer" content="no-referrer">` stripped `document.referrer` across Bilibili's `player.html` -> `mbplayer.html` redirect and making the danmaku toggle apply on mobile embeds too.
+- Fixed a `ReferenceError` (`danmuku is not defined`) regression in `localPlayer()` when opening cached videos with danmaku.
+
 ## 0.0.6 - 2026-12-24
 
 ### Fixed
