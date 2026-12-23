@@ -88,7 +88,8 @@ chatbili leisure delete 20261224-lunch                        # Delete temporary
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `CHATBILI_HOME` | Database, cache, drafts, and accounts | `~/.chatarch/chatbili` |
-| `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks | `http://127.0.0.1:18097` |
+| `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks (supports comma-separated origins) | `http://127.0.0.1:18097` |
+| `CHATBILI_EXTRA_ORIGINS` | Additional allowed origins (comma-separated, dispatched strictly by Host with per-origin ChatLogin checks) | empty |
 | `CHATBILI_LOGIN_INSTANCE` | ChatLogin instance name | `ChatBili` |
 | `CHATBILI_USER_QUOTA_GB` | Cache and draft space per user | `50` |
 | `CHATBILI_CHATEVENT_COMMAND` | Path of the `chatevent` command; when set, new uploads are recorded in the local ChatEvent | not recorded |

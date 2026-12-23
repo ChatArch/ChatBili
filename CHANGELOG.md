@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.4 - 2026-12-24
+
+### Added
+
+- Added multi-origin support (`CHATBILI_EXTRA_ORIGINS` or comma-separated `CHATBILI_PUBLIC_ORIGIN`) via strict per-Host ASGI dispatch to per-origin `ChatLogin` `ManagedAuth` routers sharing one `ManagedUsers`, `Store`, and `Worker`, allowing both `.local` and `.public` HTTPS entries to authenticate cleanly without weakening same-origin or `__Host-` cookie boundaries.
+
 ## 0.0.3 - 2026-12-24
 
 ### Added
