@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.5 - 2026-12-24
+
+### Changed
+
+- Simplified copy and visual density across the homepage and Leisure column (`未看完`, `待选 / 想看 / 全部 / 已取消`, compact single-line notes, and concise controls).
+
 ## 0.0.4 - 2026-12-24
 
 ### Added
