@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ChatBili</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/vendor/artplayer.js" defer></script>
+<script src="/static/vendor/artplayer-plugin-danmuku.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">ChatBili</a>
+  <nav aria-label="主导航">
+    <a href="#/">首页</a><a href="#/news">动态<span id="unread" class="count" hidden></span></a><a href="#/follows">关注</a><a href="#/topics">主题</a><a href="#/cache">缓存</a><a href="#/drafts">投稿</a>
+  </nav>
+  <form id="add" role="search">
+    <input id="add-input" aria-label="视频链接" placeholder="粘贴 BV 号或视频链接" autocomplete="off" required>
+    <button>打开</button>
+  </form>
+  <a id="me" class="account" href="#/me" title="我的主页"><span class="avatar" aria-hidden="true"></span><span class="name">我的主页</span></a>
+  <button id="logout" class="plain">退出</button>
+</header>
+<main id="main" tabindex="-1"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

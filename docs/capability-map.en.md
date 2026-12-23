@@ -27,6 +27,7 @@ Use this page to check which first-class capabilities `ChatBili` currently owns,
 | CLI base entry | Implemented | The template generates a Click group, `--version`, shared CLI tree options, and base tests. |
 | ChatEnv provider | Implemented | The template generates `config.py` and a `chatenv.configs` entry point. |
 | Video download | Verified | `chatbili download` / `download_video()` with part selection, a resolution cap, audio-only mode, and danmaku. Bangumi and courses are unsupported; login and membership limits are not bypassed. |
+| Website | Implemented | `chatbili serve`: filtering, following, online playback, caching, danmaku, and drafts. It does not sign in to Bilibili or publish there. |
 
 ## Out of Scope
 

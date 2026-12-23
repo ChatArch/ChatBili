@@ -5,6 +5,7 @@
 ### Added
 
 - Added `chatbili download` and `chatbili.download.download_video()` to download Bilibili videos by BV id, av id, video URL, or b23.tv short link, with part selection, a resolution cap, audio-only mode, and danmaku export.
+- Added `chatbili serve` and the `web` extra: a private website for chosen videos, followed uploaders, topic filters, online playback, server caching, danmaku sync, draft previews, and a personal space with uploads and watch history.
 - Added `yt-dlp` and `imageio-ffmpeg` as runtime dependencies.
 
 ## 0.0.2 - 2026-08-21

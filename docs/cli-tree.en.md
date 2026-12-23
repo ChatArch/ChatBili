@@ -12,7 +12,8 @@ chatbili
 ├── --version                  # Print the current package version
 ├── --tree                     # Print the registered CLI tree with parameter signatures
 ├── --tree-brief               # Keep command nodes and descriptions, but omit signatures
-└── download [TARGET]          # Download a video by BV id, av id, or link
+├── download [TARGET]          # Download a video by BV id, av id, or link
+└── serve                      # Run the website (needs the web extra)
 ```
 
 ## Base Entries
@@ -38,6 +39,33 @@ chatbili download BV17x411w7KC --danmaku    # Also save danmaku XML
 An av id, a video URL (`?p=N` selects that part), or a b23.tv short link also works; `-o` sets the output directory. File paths go to stdout and progress goes to stderr.
 
 Bilibili offers only lower resolutions without a login. Use `--cookies-from-browser chrome` to read the login of a local browser; ChatBili neither stores nor prints cookies. Download only content you are entitled to use.
+
+## Website
+
+A Bilibili page for content you choose yourself, without a recommendation feed. Every page needs a ChatLogin account, and users cannot see each other's data.
+
+```bash
+pip install "ChatBili[web]"
+chatlogin users bootstrap <username> --instance ChatBili --home ~/.chatarch/chatbili/accounts
+chatbili serve
+```
+
+- **Home**: continue watching, followed uploaders, chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
+- **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
+- **My space**: your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore. Bind your own Bilibili accounts by UID in its settings.
+- **Topics**: keywords that describe your interests; keywords can also hide videos.
+- **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, and danmaku sync.
+- **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.
+
+Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pauses and is retried after 20 minutes.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `CHATBILI_HOME` | Database, cache, drafts, and accounts | `~/.chatarch/chatbili` |
+| `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks | `http://127.0.0.1:18097` |
+| `CHATBILI_LOGIN_INSTANCE` | ChatLogin instance name | `ChatBili` |
+| `CHATBILI_USER_QUOTA_GB` | Cache and draft space per user | `50` |
+| `CHATBILI_CHATEVENT_COMMAND` | Path of the `chatevent` command; when set, new uploads are recorded in the local ChatEvent | not recorded |
 
 ## Status Contract
 

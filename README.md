@@ -55,6 +55,33 @@ chatbili download BV17x411w7KC --danmaku    # 同时保存弹幕 XML
 
 未登录时 B 站只提供较低的清晰度。需要更高清晰度时，用 `--cookies-from-browser chrome` 读取本机浏览器的登录态；ChatBili 不保存也不输出 cookie。请只下载你有权使用的内容。
 
+## 网站
+
+自己挑内容看的 B 站页面，没有推荐流。所有页面都要登录（ChatLogin），每个用户的数据互相不可见。
+
+```bash
+pip install "ChatBili[web]"
+chatlogin users bootstrap <用户名> --instance ChatBili --home ~/.chatarch/chatbili/accounts
+chatbili serve
+```
+
+- **首页**：继续看、关注的 UP 主、自己挑的视频、自己的投稿；可按主题、关键词和是否看完筛选。
+- **动态**：关注的 UP 主有新投稿时记一条，并显示未读数；可以同时写进 ChatEvent。
+- **我的主页**：自己的 B 站投稿和预览稿、挑过的视频、观看记录，可恢复的“不感兴趣”；在设置里填 UID 绑定自己的 B 站账号。
+- **主题**：用关键词定义感兴趣的内容，也可以屏蔽关键词。
+- **播放**：默认用 B 站官方播放器在线看；缓存到服务器后可续播、下载，并同步弹幕。
+- **投稿**：预览稿只有作者能看；发布仍在 B 站投稿页完成。
+
+UP 主的列表每 3 小时更新一次。B 站限制读取时会暂停，20 分钟后再试。
+
+| 变量 | 用途 | 默认值 |
+| --- | --- | --- |
+| `CHATBILI_HOME` | 数据库、缓存、预览稿和账号的目录 | `~/.chatarch/chatbili` |
+| `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用 | `http://127.0.0.1:18097` |
+| `CHATBILI_LOGIN_INSTANCE` | ChatLogin 实例名 | `ChatBili` |
+| `CHATBILI_USER_QUOTA_GB` | 每个用户的缓存和预览稿空间 | `50` |
+| `CHATBILI_CHATEVENT_COMMAND` | `chatevent` 命令的路径；设置后，新投稿会写入本机的 ChatEvent | 不写入 |
+
 ## 命令行规范
 
 这个模板默认依赖 `chatstyle>=0.2.0,<0.3.0` 和 `chatenv>=0.2.10,<0.3.0`，新增命令应优先使用：

@@ -1,0 +1,273 @@
+from dataclasses import replace
+
+import pytest
+
+pytest.importorskip("chatlogin")
+from fastapi import APIRouter, HTTPException
+from fastapi.testclient import TestClient
+
+from chatbili import download as dl
+from chatbili.info import BiliInfoError, VideoInfo, VideoPart, parse_uploader
+from chatbili.web import server, worker as worker_module
+from chatbili.web.events import video_event
+
+A, B = "BV17x411w7KC", "BV1wvkqzAEAr"
+
+
+def info(bvid=A, owner=7, parts=2):
+    return VideoInfo(bvid, "title", "https://i0.hdslb.com/x.jpg", "", 60, 100, owner, "up",
+                     [VideoPart(n, f"p{n}", 30) for n in range(1, parts + 1)])
+
+
+class FakeAuth:
+    router = APIRouter()
+
+    async def current_user(self, request):
+        name = request.headers.get("x-user")
+        if not name:
+            raise HTTPException(401)
+        return type("P", (), {"user_id": name})()
+
+    async def csrf_user(self, request):
+        if request.headers.get("x-csrf-token") != "ok":
+            raise HTTPException(403)
+        return await self.current_user(request)
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "fetch_video", lambda target: info())
+    settings = server.Settings(home=tmp_path, origin="http://127.0.0.1:1", quota_gb=1e-6)  # about 1 KB
+    return server.create_app(settings, auth=FakeAuth(), start_worker=False)
+
+
+def client(app, name):
+    return TestClient(app, headers={"x-user": name, "x-csrf-token": "ok"})
+
+
+def fake_download(size=500):
+    def run(target, folder, **kwargs):
+        folder.mkdir(parents=True)
+        path = folder / "v.mp4"
+        path.write_bytes(b"x" * size)
+        return [dl.DownloadedVideo(target, "t", path, 1080)]
+    return run
+
+
+def test_everything_needs_login_and_writes_need_csrf(app):
+    anonymous = TestClient(app)
+    assert anonymous.get("/", follow_redirects=False).status_code == 303
+    for path in ("/api/home", "/api/me", "/api/news", "/api/cache", "/api/drafts", f"/media/{A}/1/video", f"/api/videos/{A}"):
+        assert anonymous.get(path).status_code == 401
+    assert TestClient(app, headers={"x-user": "a"}).post("/api/videos", json={"target": A}).status_code == 403
+
+
+def test_lists_and_progress_are_private(app):
+    a, b = client(app, "a"), client(app, "b")
+    assert a.post("/api/videos", json={"target": A}).json() == {"bvid": A, "page": 1}
+    a.put(f"/api/videos/{A}/2/progress", json={"position": 12})
+    home = a.get("/api/home").json()
+    assert home["saved"][0]["resume"] == {"page": 2, "position": 12}
+    assert home["continue"][0]["bvid"] == A
+    assert b.get("/api/home").json()["saved"] == []
+    assert a.put(f"/api/videos/{A}/3/progress", json={"position": 1}).status_code == 404
+    assert a.post("/api/videos", json={"target": "nonsense"}).status_code == 400
+
+
+def test_cache_is_shared_on_disk_but_private_per_user(app, monkeypatch):
+    monkeypatch.setattr(worker_module, "download_video", fake_download())
+    a, b = client(app, "a"), client(app, "b")
+    a.post("/api/videos", json={"target": A})
+    a.post(f"/api/cache/{A}/1")
+    job = app.state.store.next_cache()
+    app.state.worker.run_download(job["bvid"], job["page"])
+    assert a.get(f"/media/{A}/1/video", headers={"range": "bytes=0-9"}).status_code == 206
+    assert b.get(f"/media/{A}/1/video").status_code == 404
+    b.post(f"/api/cache/{A}/1")
+    assert app.state.store.next_cache() is None  # reused, not downloaded twice
+    a.delete(f"/api/cache/{A}/1")
+    assert a.get(f"/media/{A}/1/video").status_code == 404
+    assert b.get(f"/media/{A}/1/video").status_code == 200
+    b.delete(f"/api/cache/{A}/1")
+    assert not app.state.worker.folder(A, 1).exists()
+
+
+def test_cancelled_download_is_removed_when_it_finishes(app, monkeypatch):
+    monkeypatch.setattr(worker_module, "download_video", fake_download())
+    a = client(app, "a")
+    a.post("/api/videos", json={"target": A})
+    a.post(f"/api/cache/{A}/1")
+    app.state.store.next_cache()
+    a.delete(f"/api/cache/{A}/1")
+    app.state.worker.run_download(A, 1)
+    assert not app.state.worker.folder(A, 1).exists()
+    assert app.state.store._all("SELECT * FROM caches") == []
+
+
+def test_failed_download_can_be_retried_and_quota_applies(app, monkeypatch):
+    def fail(*args, **kwargs):
+        raise dl.BiliDownloadError("blocked")
+
+    monkeypatch.setattr(worker_module, "download_video", fail)
+    a = client(app, "a")
+    a.post("/api/videos", json={"target": A})
+    a.post(f"/api/cache/{A}/1")
+    app.state.store.next_cache()
+    app.state.worker.run_download(A, 1)
+    assert a.get("/api/cache").json()["items"][0]["error"] == "blocked"
+    a.post(f"/api/cache/{A}/1")
+    monkeypatch.setattr(worker_module, "download_video", fake_download(5000))
+    app.state.store.next_cache()
+    app.state.worker.run_download(A, 1)
+    assert a.post(f"/api/cache/{A}/2").status_code == 409
+
+
+def test_follow_marks_own_account_and_survives_a_bad_video(app, monkeypatch):
+    def fetch(target):
+        if target.video_id == A:
+            raise BiliInfoError("gone")
+        return info(B)
+
+    monkeypatch.setattr(worker_module, "list_uploads", lambda uploader, limit: [A, B])
+    monkeypatch.setattr(worker_module, "fetch_video", fetch)
+    monkeypatch.setattr(worker_module, "DETAIL_PAUSE", 0)
+    a = client(app, "a")
+    a.post("/api/follows", json={"uploader": "https://space.bilibili.com/7/video"})
+    app.state.worker.run_refresh(7)
+    assert [v["bvid"] for v in a.get("/api/home").json()["following"]] == [B]
+    a.post("/api/follows", json={"uploader": "7", "mine": True})
+    home = a.get("/api/home").json()
+    assert home["following"] == [] and home["mine"][0]["bvid"] == B
+    assert a.get("/api/follows").json()[0]["name"] == "up"
+
+
+def test_blocked_uploader_is_retried_later(app):
+    a, store = client(app, "a"), app.state.store
+    a.post("/api/follows", json={"uploader": "7"})
+    assert store.due_uploaders(100, 10) == [7]
+    store.set_uploader(7, name=None, error="blocked")
+    assert store.due_uploaders(100, 10) == []
+    assert store.due_uploaders(100, -1) == [7]
+    assert a.get("/api/home").json()["refresh_error"] == "blocked"
+    store.set_uploader(7, name="up", error=None)
+    assert store.due_uploaders(100, -1) == []
+
+
+def test_topics_filter_the_feed_and_dismissed_videos_stay_hidden(app, monkeypatch):
+    a, b = client(app, "a"), client(app, "b")
+    for user in (a, b):
+        user.post("/api/follows", json={"uploader": "7"})
+    app.state.store.put_video(info(B))
+    topic = a.post("/api/topics", json={"name": "分集", "words": "P2，none"}).json()["id"]
+    assert a.get("/api/home").json()["following"][0]["topics"] == [topic]
+    assert b.get("/api/topics").json() == []
+    a.put(f"/api/videos/{B}/dismissed")
+    assert a.get("/api/home").json()["following"] == []
+    assert len(b.get("/api/home").json()["following"]) == 1
+    a.delete(f"/api/videos/{B}/dismissed")
+    a.post("/api/topics", json={"name": "TITLE", "hide": True})
+    home = a.get("/api/home").json()
+    assert home["following"] == [] and home["hidden_count"] == 1
+
+
+def test_my_space_collects_uploads_history_and_hidden_videos(app):
+    a, b = client(app, "a"), client(app, "b")
+    a.post("/api/videos", json={"target": A})
+    app.state.store.put_video(info(B, owner=9))
+    a.post("/api/follows", json={"uploader": "7", "mine": True})
+    a.post("/api/follows", json={"uploader": "9"})
+    a.put(f"/api/videos/{A}/1/progress", json={"position": 30, "done": True})
+    a.put(f"/api/videos/{A}/2/visit")
+    a.put(f"/api/videos/{B}/1/visit")
+    a.put(f"/api/videos/{B}/dismissed")
+    space = a.get("/api/me").json()
+    assert [x["id"] for x in space["accounts"]] == [7] and space["following"] == 1
+    assert [v["bvid"] for v in space["uploads"]] == [A] and [v["bvid"] for v in space["dismissed"]] == [B]
+    assert [(v["bvid"], v["last_page"]) for v in space["history"]] == [(B, 1), (A, 2)]
+    other = b.get("/api/me").json()
+    assert other["history"] == other["uploads"] == other["accounts"] == other["dismissed"] == []
+    assert a.put(f"/api/videos/{A}/3/visit").status_code == 404
+    b.delete(f"/api/videos/{A}/history")
+    a.delete(f"/api/videos/{B}/history")
+    assert [v["bvid"] for v in a.get("/api/me").json()["history"]] == [A]
+    assert app.state.store.is_mine(7) and not app.state.store.is_mine(9)
+
+
+def test_only_videos_after_the_first_look_become_news(app, monkeypatch):
+    sent, uploads, future = [], [A], 4_000_000_000
+    monkeypatch.setattr(worker_module, "list_uploads", lambda uploader, limit: uploads)
+    monkeypatch.setattr(worker_module, "fetch_video",
+                        lambda target: replace(info(target.video_id), published=100 if target.video_id == A else future))
+    monkeypatch.setattr(worker_module, "DETAIL_PAUSE", 0)
+    monkeypatch.setattr(worker_module, "send", lambda command, video: sent.append(video["bvid"]))
+    a, b, worker = client(app, "a"), client(app, "b"), app.state.worker
+    worker.event_command = "chatevent"
+    a.post("/api/follows", json={"uploader": "7"})
+    worker.run_refresh(7)
+    assert a.get("/api/news").json() == []
+    uploads.insert(0, B)
+    for _ in range(2):
+        worker.run_refresh(7)
+        worker.send_events()
+    assert sent == [B]
+    assert [(v["bvid"], v["unread"]) for v in a.get("/api/news").json()] == [(B, True)]
+    assert b.get("/api/news").json() == []
+    a.put("/api/news/seen")
+    assert a.get("/api/news").json()[0]["unread"] is False
+
+
+def test_event_names_the_uploader_and_no_website_user():
+    video = {"bvid": B, "published": 100, "owner_id": 7, "owner_name": "up", "title": "t", "duration": 9, "parts": [1]}
+    event = video_event(video)
+    assert event["id"] == f"video.published:{B}" and event["actor"]["id"] == "7"
+    assert event["occurred_at"] == "1970-01-01T00:01:40+00:00" and "user" not in event["payload"]
+
+
+def test_danmaku_sync_needs_a_cached_video(app, monkeypatch):
+    monkeypatch.setattr(worker_module, "download_video", fake_download())
+
+    def danmaku(bvid, page, folder):
+        path = folder / "new.danmaku.xml"
+        path.write_text('<i><d p="1,1">a</d><d p="2,1">b</d></i>')
+        return path
+
+    monkeypatch.setattr(server, "download_danmaku", danmaku)
+    a = client(app, "a")
+    a.post("/api/videos", json={"target": A})
+    assert a.post(f"/api/cache/{A}/1/danmaku").status_code == 404
+    a.post(f"/api/cache/{A}/1")
+    app.state.store.next_cache()
+    app.state.worker.run_download(A, 1)
+    assert a.post(f"/api/cache/{A}/1/danmaku").json() == {"count": 2}
+    assert "<d " in a.get(f"/media/{A}/1/danmaku.xml").text
+
+
+def test_drafts_are_visible_to_the_author_only(app, tmp_path):
+    a, b = client(app, "a"), client(app, "b")
+    draft = a.post("/api/drafts", json={"title": "稿"}).json()["id"]
+    put = lambda c, kind, name, data: c.put(f"/api/drafts/{draft}/{kind}", content=data, headers={"x-file-name": name})
+    assert put(a, "video", "%E7%A8%BF.mp4", b"v" * 300).status_code == 200
+    assert put(a, "cover", "c.png", b"c").status_code == 200
+    assert put(a, "video", "x.html", b"v").status_code == 415
+    assert put(a, "video", "big.mp4", b"v" * 5000).status_code == 413
+    assert put(b, "video", "x.mp4", b"v").status_code == 404
+    detail = a.get(f"/api/drafts/{draft}").json()
+    assert detail["video_name"] == "稿.mp4" and detail["size"] == 300
+    assert a.get(f"/drafts/{draft}/video").content == b"v" * 300
+    assert b.get(f"/drafts/{draft}/video").status_code == 404
+    assert b.get(f"/api/drafts/{draft}").status_code == 404
+    b.delete(f"/api/drafts/{draft}")
+    assert len(list((tmp_path / "drafts" / draft).iterdir())) == 2
+    a.delete(f"/api/drafts/{draft}")
+    assert not (tmp_path / "drafts" / draft).exists()
+
+
+@pytest.mark.parametrize("raw", ["88461692", "UID: 88461692", "https://space.bilibili.com/88461692/video?x=1"])
+def test_parse_uploader(raw):
+    assert parse_uploader(raw) == 88461692
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "https://example.com/88461692"])
+def test_parse_uploader_rejects_other_input(raw):
+    with pytest.raises(ValueError):
+        parse_uploader(raw)
