@@ -11,12 +11,12 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi import Path as PathParam
 from starlette.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from chatbili import __version__
@@ -50,16 +50,26 @@ MAX_COVER = 10 * 1024**2
 class Settings:
     home: Path
     origin: str
+    extra_origins: tuple[str, ...] = ()
     login_instance: str = "ChatBili"
     quota_gb: float = 50
     event_command: str | None = None
 
+    def all_origins(self) -> tuple[str, ...]:
+        parts = [p.strip().rstrip("/") for p in re.split(r"[,;\s]+", self.origin) if p.strip()]
+        parts.extend(p.strip().rstrip("/") for p in self.extra_origins if p.strip())
+        return tuple(dict.fromkeys(parts)) or ("http://127.0.0.1:18097",)
+
     @classmethod
     def from_env(cls) -> "Settings":
         env = os.environ
+        raw_origin = env.get("CHATBILI_PUBLIC_ORIGIN") or "http://127.0.0.1:18097"
+        raw_extra = env.get("CHATBILI_EXTRA_ORIGINS") or ""
+        extras = tuple(p.strip().rstrip("/") for p in re.split(r"[,;\s]+", raw_extra) if p.strip())
         return cls(
             home=Path(env.get("CHATBILI_HOME") or "~/.chatarch/chatbili").expanduser(),
-            origin=env.get("CHATBILI_PUBLIC_ORIGIN") or "http://127.0.0.1:18097",
+            origin=raw_origin,
+            extra_origins=extras,
             login_instance=env.get("CHATBILI_LOGIN_INSTANCE") or "ChatBili",
             quota_gb=float(env.get("CHATBILI_USER_QUOTA_GB") or 50),
             event_command=env.get("CHATBILI_CHATEVENT_COMMAND") or None,
@@ -125,51 +135,122 @@ class PickStatusInput(BaseModel):
     sync_saved: bool = True
 
 
-def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True) -> FastAPI:
+class _HostDispatcher:
+    """Route requests by exact Host header to per-origin ChatLogin FastAPI apps."""
+
+    def __init__(self, primary: FastAPI, sites: dict[str, FastAPI]) -> None:
+        self.primary = primary
+        self.sites = sites
+        self.state = primary.state
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            await self.primary(scope, receive, send)
+            return
+        hosts = [v.decode("latin1").strip().lower() for k, v in scope.get("headers", ()) if k == b"host"]
+        if len(hosts) == 1 and hosts[0] in self.sites:
+            await self.sites[hosts[0]](scope, receive, send)
+            return
+        if len(hosts) == 1 and scope.get("path") == "/health":
+            hostname = urlsplit(f"http://{hosts[0]}").hostname
+            if hostname in ("127.0.0.1", "localhost", "::1"):
+                await self.primary(scope, receive, send)
+                return
+        await PlainTextResponse("Invalid host", status_code=400)(scope, receive, send)
+
+
+def _theme_file_in(theme_dir: Path, name: str) -> Path | None:
+    if not THEME_NAME.fullmatch(name):
+        return None
+    if Path(name).suffix.lower() not in THEME_TYPES:
+        return None
+    candidate = theme_dir / name
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(theme_dir.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True):
     settings = settings or Settings.from_env()
     settings.home.mkdir(parents=True, exist_ok=True)
     store = Store(settings.home / "chatbili.sqlite3")
     worker = Worker(store, settings.home / "cache", settings.event_command)
+    theme_dir = settings.home / "theme"
+
+    if auth is not None:
+        return _build_site_app(settings, store, worker, auth=auth, start_worker=start_worker)
+
+    from chatlogin.managed import ManagedUsers
+    from chatlogin.managed_web import create_managed_auth
+    from chatlogin.ui import LoginUI
+
+    origins = settings.all_origins()
+    login_css = "/theme/login-theme.css" if _theme_file_in(theme_dir, "login-theme.css") else None
+    login_logo = "/theme/brand-emblem.webp" if _theme_file_in(theme_dir, "brand-emblem.webp") else None
+    ui = LoginUI(
+        title="ChatBili", subtitle="看自己挑的视频。", style="minimal",
+        stylesheet_url=login_css, logo_url=login_logo,
+    )
+    shared_users = ManagedUsers.for_instance(settings.login_instance, home=settings.home / "accounts")
+
+    def make_site(origin: str, run_worker: bool) -> FastAPI:
+        site_auth = create_managed_auth(
+            instance=settings.login_instance,
+            origin=origin,
+            users=shared_users,
+            ui=ui,
+            allow_insecure_loopback=origin.startswith(("http://127.0.0.1", "http://localhost")),
+        )
+        return _build_site_app(settings, store, worker, auth=site_auth, start_worker=run_worker)
+
+    if len(origins) == 1:
+        return make_site(origins[0], start_worker)
+
+    sites: dict[str, FastAPI] = {}
+    primary: FastAPI | None = None
+    for idx, origin in enumerate(origins):
+        host = urlsplit(origin).netloc.lower()
+        if not host:
+            raise ValueError(f"Invalid origin: {origin!r}")
+        app_i = make_site(origin, start_worker and idx == 0)
+        sites[host] = app_i
+        if primary is None:
+            primary = app_i
+    assert primary is not None
+    return _HostDispatcher(primary, sites)
+
+
+def _build_site_app(
+    settings: Settings,
+    store: Store,
+    worker: Worker,
+    *,
+    auth,
+    start_worker: bool = True,
+) -> FastAPI:
     drafts_dir = settings.home / "drafts"
     theme_dir = settings.home / "theme"
     quota = int(settings.quota_gb * 1024**3)
 
     def theme_file(name: str) -> Path | None:
-        if not THEME_NAME.fullmatch(name):
-            return None
-        if Path(name).suffix.lower() not in THEME_TYPES:
-            return None
-        candidate = theme_dir / name
-        if candidate.is_symlink() or not candidate.is_file():
-            return None
-        try:
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(theme_dir.resolve(strict=True))
-        except (OSError, ValueError):
-            return None
-        return resolved
+        return _theme_file_in(theme_dir, name)
 
     @asynccontextmanager
     async def lifespan(_app):
         if start_worker:
             worker.start()
         yield
-        worker.stop()
+        if start_worker:
+            worker.stop()
 
     app = FastAPI(title="ChatBili", version=__version__, docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
     app.state.store, app.state.worker = store, worker
-    if auth is None:
-        from chatlogin.managed_web import create_managed_auth
-        from chatlogin.ui import LoginUI
-
-        login_css = "/theme/login-theme.css" if theme_file("login-theme.css") else None
-        login_logo = "/theme/brand-emblem.webp" if theme_file("brand-emblem.webp") else None
-        auth = create_managed_auth(
-            instance=settings.login_instance, origin=settings.origin, home=settings.home / "accounts",
-            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal",
-                       stylesheet_url=login_css, logo_url=login_logo),
-            allow_insecure_loopback=settings.origin.startswith(("http://127.0.0.1", "http://localhost")))
     app.include_router(auth.router)
 
     async def reader(request: Request) -> str:

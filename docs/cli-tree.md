@@ -69,7 +69,8 @@ UP 主的列表每 3 小时更新一次。B 站限制读取时会暂停，20 分
 | 变量 | 用途 | 默认值 |
 | --- | --- | --- |
 | `CHATBILI_HOME` | 数据库、缓存、预览稿和账号的目录 | `~/.chatarch/chatbili` |
-| `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用 | `http://127.0.0.1:18097` |
+| `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用（可填逗号分隔多个 Origin） | `http://127.0.0.1:18097` |
+| `CHATBILI_EXTRA_ORIGINS` | 额外允许的内网/公网同源地址（逗号分隔，各自独立按 Host 严格校验 Origin） | 空 |
 | `CHATBILI_LOGIN_INSTANCE` | ChatLogin 实例名 | `ChatBili` |
 | `CHATBILI_USER_QUOTA_GB` | 每个用户的缓存和预览稿空间 | `50` |
 | `CHATBILI_CHATEVENT_COMMAND` | `chatevent` 命令的路径；设置后，新投稿会写入本机的 ChatEvent | 不写入 |

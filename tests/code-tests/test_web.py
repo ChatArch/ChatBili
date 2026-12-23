@@ -438,3 +438,53 @@ def test_leisure_batch_import_and_export_endpoints(app, monkeypatch):
     assert exp.json()["items"][0]["bvid"] == A
     assert exp.json()["items"][0]["tag"] == "雍正王朝"
     assert b.get(f"/api/leisure/lists/{list_id}/export").status_code == 404
+
+
+def test_multi_origin_dispatch_supports_local_and_public_strictly(tmp_path):
+    from chatlogin.managed import ManagedUsers
+
+    settings = server.Settings(
+        home=tmp_path,
+        origin="https://bili.public.example",
+        extra_origins=("https://bili.local.example",),
+        login_instance="chatbili",
+    )
+    users = ManagedUsers.for_instance("chatbili", home=tmp_path / "accounts")
+    users.bootstrap_owner("rex@example.com", "CorrectHorseBatteryStaple1!", display_name="Rex")
+
+    multi_app = server.create_app(settings, start_worker=False)
+    pub = TestClient(multi_app, base_url="https://bili.public.example")
+    loc = TestClient(multi_app, base_url="https://bili.local.example")
+
+    # Both configured origins authenticate cleanly against the same ManagedUsers store
+    r_pub = pub.post(
+        "/auth/login",
+        headers={"Origin": "https://bili.public.example"},
+        json={"username": "rex@example.com", "password": "CorrectHorseBatteryStaple1!"},
+    )
+    assert r_pub.status_code == 200 and r_pub.json()["authenticated"] is True
+    assert pub.get("/api/home").status_code == 200
+
+    r_loc = loc.post(
+        "/auth/login",
+        headers={"Origin": "https://bili.local.example"},
+        json={"username": "rex@example.com", "password": "CorrectHorseBatteryStaple1!"},
+    )
+    assert r_loc.status_code == 200 and r_loc.json()["authenticated"] is True
+    assert loc.get("/api/home").status_code == 200
+
+    # Cross-origin login between local and public (or any unknown origin) is strictly rejected (403)
+    r_cross = loc.post(
+        "/auth/login",
+        headers={"Origin": "https://bili.public.example"},
+        json={"username": "rex@example.com", "password": "CorrectHorseBatteryStaple1!"},
+    )
+    assert r_cross.status_code == 403
+
+    # Unknown Host rejected with 400, while loopback /health still succeeds
+    evil = TestClient(multi_app, base_url="https://evil.example")
+    assert evil.get("/").status_code == 400
+    assert evil.get("/health").status_code == 400
+    loopback = TestClient(multi_app, base_url="http://127.0.0.1:18097")
+    assert loopback.get("/health").status_code == 200
+    assert loopback.get("/").status_code == 400
