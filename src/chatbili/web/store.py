@@ -49,6 +49,16 @@ CREATE TABLE IF NOT EXISTS drafts (
   tags TEXT DEFAULT '', video TEXT, video_name TEXT, size INTEGER DEFAULT 0, cover TEXT,
   created REAL, updated REAL);
 CREATE INDEX IF NOT EXISTS drafts_user ON drafts(user, updated);
+CREATE TABLE IF NOT EXISTS pick_lists (
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT DEFAULT '',
+  kind TEXT DEFAULT 'leisure', temporary INTEGER DEFAULT 1, created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS pick_lists_user ON pick_lists(user, updated);
+CREATE TABLE IF NOT EXISTS pick_items (
+  list_id TEXT NOT NULL, user TEXT NOT NULL, bvid TEXT NOT NULL,
+  tag TEXT DEFAULT '', note TEXT DEFAULT '', status TEXT DEFAULT 'pending',
+  position INTEGER DEFAULT 0, added REAL, updated REAL,
+  PRIMARY KEY (list_id, bvid));
+CREATE INDEX IF NOT EXISTS pick_items_user ON pick_items(user, list_id, status, position);
 """
 
 
@@ -396,3 +406,168 @@ class Store:
     def delete_draft(self, user: str, draft_id: str) -> bool:
         with self._write() as db:
             return db.execute("DELETE FROM drafts WHERE user=? AND id=?", (user, draft_id)).rowcount > 0
+
+    # leisure / personal recommendation candidate lists --------------------------
+    def create_pick_list(
+        self,
+        user: str,
+        list_id: str,
+        title: str,
+        *,
+        subtitle: str = "",
+        kind: str = "leisure",
+        temporary: bool = True,
+    ) -> None:
+        now = time.time()
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO pick_lists (id,user,title,subtitle,kind,temporary,created,updated) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "title=excluded.title, subtitle=excluded.subtitle, kind=excluded.kind, "
+                "temporary=excluded.temporary, updated=excluded.updated WHERE pick_lists.user=excluded.user",
+                (list_id, user, title, subtitle, kind, int(temporary), now, now),
+            )
+
+    def pick_lists(self, user: str) -> list[dict]:
+        rows = self._all(
+            "SELECT l.*, "
+            "SUM(CASE WHEN i.status='pending' THEN 1 ELSE 0 END) AS pending_count, "
+            "SUM(CASE WHEN i.status='picked' THEN 1 ELSE 0 END) AS picked_count, "
+            "SUM(CASE WHEN i.status='dismissed' THEN 1 ELSE 0 END) AS dismissed_count, "
+            "COUNT(i.bvid) AS total_count "
+            "FROM pick_lists l LEFT JOIN pick_items i ON i.list_id=l.id AND i.user=l.user "
+            "WHERE l.user=? GROUP BY l.id ORDER BY l.updated DESC, l.created DESC",
+            user,
+        )
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "subtitle": r["subtitle"] or "",
+                "kind": r["kind"] or "leisure",
+                "temporary": bool(r["temporary"]),
+                "created": r["created"],
+                "updated": r["updated"],
+                "counts": {
+                    "pending": int(r["pending_count"] or 0),
+                    "picked": int(r["picked_count"] or 0),
+                    "dismissed": int(r["dismissed_count"] or 0),
+                    "total": int(r["total_count"] or 0),
+                },
+            }
+            for r in rows
+        ]
+
+    def pick_list(self, user: str, list_id: str) -> dict | None:
+        row = self._one("SELECT * FROM pick_lists WHERE user=? AND id=?", user, list_id)
+        if not row:
+            return None
+        return {**row, "temporary": bool(row["temporary"])}
+
+    def delete_pick_list(self, user: str, list_id: str) -> bool:
+        with self._write() as db:
+            db.execute("DELETE FROM pick_items WHERE user=? AND list_id=?", (user, list_id))
+            return db.execute("DELETE FROM pick_lists WHERE user=? AND id=?", (user, list_id)).rowcount > 0
+
+    def add_pick_item(
+        self,
+        user: str,
+        list_id: str,
+        bvid: str,
+        *,
+        tag: str = "",
+        note: str = "",
+        status: str = "pending",
+        position: int | None = None,
+    ) -> None:
+        now = time.time()
+        with self._write() as db:
+            if position is None:
+                row = db.execute(
+                    "SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM pick_items WHERE user=? AND list_id=?",
+                    (user, list_id),
+                ).fetchone()
+                position = int(row["pos"])
+            db.execute(
+                "INSERT INTO pick_items (list_id,user,bvid,tag,note,status,position,added,updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(list_id,bvid) DO UPDATE SET "
+                "tag=CASE WHEN excluded.tag!='' THEN excluded.tag ELSE pick_items.tag END, "
+                "note=CASE WHEN excluded.note!='' THEN excluded.note ELSE pick_items.note END, "
+                "updated=excluded.updated WHERE pick_items.user=excluded.user",
+                (list_id, user, bvid, tag, note, status, position, now, now),
+            )
+            db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (now, user, list_id))
+
+    def pick_item(self, user: str, list_id: str, bvid: str) -> dict | None:
+        return self._one(
+            "SELECT * FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+            user, list_id, bvid,
+        )
+
+    def set_pick_status(self, user: str, list_id: str, bvid: str, status: str) -> str | None:
+        """Update item status and return previous status, or None if missing."""
+        now = time.time()
+        with self._write() as db:
+            row = db.execute(
+                "SELECT status FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+                (user, list_id, bvid),
+            ).fetchone()
+            if not row:
+                return None
+            prev = row["status"]
+            db.execute(
+                "UPDATE pick_items SET status=?, updated=? WHERE user=? AND list_id=? AND bvid=?",
+                (status, now, user, list_id, bvid),
+            )
+            db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (now, user, list_id))
+            return prev
+
+    def remove_pick_item(self, user: str, list_id: str, bvid: str) -> bool:
+        with self._write() as db:
+            changed = db.execute(
+                "DELETE FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+                (user, list_id, bvid),
+            ).rowcount > 0
+            if changed:
+                db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (time.time(), user, list_id))
+            return changed
+
+    def clear_dismissed_picks(self, user: str, list_id: str) -> int:
+        with self._write() as db:
+            removed = db.execute(
+                "DELETE FROM pick_items WHERE user=? AND list_id=? AND status='dismissed'",
+                (user, list_id),
+            ).rowcount
+            if removed:
+                db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (time.time(), user, list_id))
+            return removed
+
+    def pick_items(self, user: str, list_id: str) -> list[dict]:
+        rows = self._all(
+            "SELECT i.tag, i.note, i.status, i.position, i.added, i.updated, "
+            "v.bvid, v.title, v.cover, v.description, v.duration, v.published, "
+            "v.owner_id, v.owner_name, v.parts, v.hydrated "
+            "FROM pick_items i JOIN videos v USING (bvid) "
+            "WHERE i.user=? AND i.list_id=? ORDER BY i.position ASC, i.added ASC",
+            user, list_id,
+        )
+        result = []
+        for r in rows:
+            video = self._video({k: r[k] for k in (
+                "bvid", "title", "cover", "description", "duration",
+                "published", "owner_id", "owner_name", "parts", "hydrated",
+            )})
+            result.append({
+                "video": video,
+                "tag": r["tag"] or "",
+                "note": r["note"] or "",
+                "status": r["status"],
+                "position": int(r["position"] or 0),
+                "added": r["added"],
+                "updated": r["updated"],
+            })
+        return result
+
+    def pending_pick_count(self, user: str) -> int:
+        row = self._one("SELECT COUNT(*) AS n FROM pick_items WHERE user=? AND status='pending'", user)
+        return int(row["n"] if row else 0)

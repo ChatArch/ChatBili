@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -29,6 +29,7 @@ STATIC = resources.files("chatbili.web") / "static"
 Bvid = Annotated[str, PathParam(pattern=r"^BV[0-9A-Za-z]{10}$")]
 Page = Annotated[int, PathParam(ge=1)]
 DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
+PickListId = Annotated[str, PathParam(pattern=r"^[0-9A-Za-z_-]{4,48}$")]
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
 COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 THEME_TYPES = {
@@ -95,6 +96,24 @@ class DraftInput(BaseModel):
     title: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=2000)
     tags: str = Field(default="", max_length=300)
+
+
+class PickListInput(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    subtitle: str = Field(default="", max_length=240)
+    kind: str = Field(default="leisure", max_length=32)
+    temporary: bool = True
+
+
+class PickItemInput(BaseModel):
+    target: str = Field(min_length=1, max_length=2000)
+    tag: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=240)
+
+
+class PickStatusInput(BaseModel):
+    status: Literal["pending", "picked", "dismissed"]
+    sync_saved: bool = True
 
 
 def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True) -> FastAPI:
@@ -271,6 +290,8 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             "hidden_count": len(feed) - len(shown),
             "topics": store.topics(user),
             "mine": cards(user, store.feed(user, mine=True)),
+            "leisure_lists": store.pick_lists(user),
+            "leisure_pending": store.pending_pick_count(user),
             "refresh_error": next((f["error"] for f in follows if f["error"]), None),
             "refreshing": bool(busy & {f["id"] for f in follows}),
         }
@@ -387,6 +408,98 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
     def delete_topic(topic_id: int, user: Writer) -> dict:
         store.delete_topic(user, topic_id)
         return {"ok": True}
+
+    # leisure / personal recommendation candidate lists --------------------------
+    def pick_list_or_404(user: str, list_id: str) -> dict:
+        row = store.pick_list(user, list_id)
+        if row is None:
+            raise HTTPException(404, "没有这个候选清单")
+        return row
+
+    @app.get("/api/leisure")
+    def leisure_index(user: Reader) -> dict:
+        lists = store.pick_lists(user)
+        saved_ids = {v["bvid"] for v in store.saved(user)}
+        enriched = []
+        for entry in lists:
+            raw_items = store.pick_items(user, entry["id"])
+            item_cards = cards(user, [row["video"] for row in raw_items])
+            items = [
+                {
+                    **card,
+                    "tag": row["tag"],
+                    "note": row["note"],
+                    "status": row["status"],
+                    "position": row["position"],
+                    "saved": card["bvid"] in saved_ids,
+                }
+                for card, row in zip(item_cards, raw_items)
+            ]
+            enriched.append({**entry, "items": items})
+        return {"lists": enriched, "pending_total": store.pending_pick_count(user)}
+
+    @app.post("/api/leisure/lists")
+    def leisure_create_list(body: PickListInput, user: Writer) -> dict:
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(400, "请填写清单名称")
+        list_id = secrets.token_hex(8)
+        store.create_pick_list(
+            user, list_id, title,
+            subtitle=body.subtitle.strip(),
+            kind=body.kind.strip() or "leisure",
+            temporary=body.temporary,
+        )
+        return {"id": list_id}
+
+    @app.delete("/api/leisure/lists/{list_id}")
+    def leisure_delete_list(list_id: PickListId, user: Writer) -> dict:
+        if not store.delete_pick_list(user, list_id):
+            raise HTTPException(404, "没有这个候选清单")
+        return {"ok": True}
+
+    @app.post("/api/leisure/lists/{list_id}/items")
+    def leisure_add_item(list_id: PickListId, body: PickItemInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        try:
+            target = parse_target(body.target)
+        except ValueError as exc:
+            raise HTTPException(400, "没有认出视频，请粘贴 BV 号、av 号或视频链接。") from exc
+        bvid = target.video_id
+        existing = store.video(bvid) if bvid.startswith("BV") else None
+        if existing is None:
+            try:
+                info = fetch_video(target)
+            except (BiliInfoError, BiliDownloadError) as exc:
+                raise HTTPException(502, str(exc)) from exc
+            store.put_video(info)
+            bvid = info.bvid
+        store.add_pick_item(user, list_id, bvid, tag=body.tag.strip(), note=body.note.strip())
+        return {"bvid": bvid}
+
+    @app.put("/api/leisure/lists/{list_id}/items/{bvid}")
+    def leisure_set_status(list_id: PickListId, bvid: Bvid, body: PickStatusInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        prev = store.set_pick_status(user, list_id, bvid, body.status)
+        if prev is None:
+            raise HTTPException(404, "清单里没有这个视频")
+        if body.sync_saved:
+            if body.status == "picked":
+                store.save(user, bvid)
+            elif prev == "picked" and body.status in ("pending", "dismissed"):
+                store.unsave(user, bvid)
+        return {"ok": True, "status": body.status, "saved": store.is_saved(user, bvid)}
+
+    @app.delete("/api/leisure/lists/{list_id}/items/{bvid}")
+    def leisure_remove_item(list_id: PickListId, bvid: Bvid, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        store.remove_pick_item(user, list_id, bvid)
+        return {"ok": True}
+
+    @app.delete("/api/leisure/lists/{list_id}/dismissed")
+    def leisure_clear_dismissed(list_id: PickListId, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        return {"removed": store.clear_dismissed_picks(user, list_id)}
 
     # following ------------------------------------------------------------------
     @app.get("/api/follows")

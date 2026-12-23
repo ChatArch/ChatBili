@@ -57,7 +57,7 @@ def fake_download(size=500):
 def test_everything_needs_login_and_writes_need_csrf(app):
     anonymous = TestClient(app)
     assert anonymous.get("/", follow_redirects=False).status_code == 303
-    for path in ("/api/home", "/api/me", "/api/news", "/api/cache", "/api/drafts", f"/media/{A}/1/video", f"/api/videos/{A}"):
+    for path in ("/api/home", "/api/me", "/api/news", "/api/leisure", "/api/cache", "/api/drafts", f"/media/{A}/1/video", f"/api/videos/{A}"):
         assert anonymous.get(path).status_code == 401
     assert TestClient(app, headers={"x-user": "a"}).post("/api/videos", json={"target": A}).status_code == 403
 
@@ -370,3 +370,49 @@ def test_paginated_backfill_resumes_after_block_and_hydrates_on_detail(app, monk
     app.state.store.put_video(replace(info(c1, parts=1), title="updated"), hydrated=False)
     after = app.state.store.video(c1)
     assert after["title"] == "updated" and len(after["parts"]) == 3 and after["hydrated"] is True
+
+
+def test_leisure_candidate_lists_are_private_and_sync_saved(app, monkeypatch):
+    monkeypatch.setattr(server, "fetch_video", lambda target: info(target.video_id))
+    a, b = client(app, "a"), client(app, "b")
+
+    created = a.post("/api/leisure/lists", json={
+        "title": "午休历史解说", "subtitle": "15–45 分钟", "temporary": True,
+    })
+    assert created.status_code == 200
+    list_id = created.json()["id"]
+
+    assert a.post(f"/api/leisure/lists/{list_id}/items", json={"target": A, "tag": "雍正王朝", "note": "开篇赈灾"}).status_code == 200
+    assert a.post(f"/api/leisure/lists/{list_id}/items", json={"target": B, "tag": "大明王朝1566", "note": "改稻为桑"}).status_code == 200
+    assert b.get("/api/leisure").json() == {"lists": [], "pending_total": 0}
+    assert b.put(f"/api/leisure/lists/{list_id}/items/{A}", json={"status": "picked"}).status_code == 404
+
+    data = a.get("/api/leisure").json()
+    assert data["pending_total"] == 2
+    assert data["lists"][0]["counts"] == {"pending": 2, "picked": 0, "dismissed": 0, "total": 2}
+    assert a.get("/api/home").json()["leisure_pending"] == 2
+
+    # Pick A -> saved automatically; dismiss B -> not saved
+    r_pick = a.put(f"/api/leisure/lists/{list_id}/items/{A}", json={"status": "picked"})
+    assert r_pick.status_code == 200 and r_pick.json()["saved"] is True
+    assert [v["bvid"] for v in a.get("/api/home").json()["saved"]] == [A]
+
+    r_dismiss = a.put(f"/api/leisure/lists/{list_id}/items/{B}", json={"status": "dismissed"})
+    assert r_dismiss.status_code == 200 and r_dismiss.json()["saved"] is False
+    assert a.get("/api/leisure").json()["pending_total"] == 0
+
+    # Clearing dismissed removes B only; deleting the temporary list keeps picked A in saved
+    assert a.delete(f"/api/leisure/lists/{list_id}/dismissed").json() == {"removed": 1}
+    assert a.get("/api/leisure").json()["lists"][0]["counts"] == {"pending": 0, "picked": 1, "dismissed": 0, "total": 1}
+    assert a.delete(f"/api/leisure/lists/{list_id}").status_code == 200
+    assert a.get("/api/leisure").json() == {"lists": [], "pending_total": 0}
+    assert [v["bvid"] for v in a.get("/api/home").json()["saved"]] == [A]
+
+    # Cancelling a previously picked item unsaves it, while dismissing an unpicked pre-saved video keeps it saved
+    l2 = a.post("/api/leisure/lists", json={"title": "第二批"}).json()["id"]
+    a.post(f"/api/leisure/lists/{l2}/items", json={"target": A})
+    a.put(f"/api/leisure/lists/{l2}/items/{A}", json={"status": "dismissed"})
+    assert [v["bvid"] for v in a.get("/api/home").json()["saved"]] == [A]
+    a.put(f"/api/leisure/lists/{l2}/items/{A}", json={"status": "picked"})
+    a.put(f"/api/leisure/lists/{l2}/items/{A}", json={"status": "dismissed"})
+    assert a.get("/api/home").json()["saved"] == []

@@ -238,7 +238,15 @@ async function homePage(id) {
     if (data.refreshing) refresh.setAttribute('aria-busy', 'true');
     const [going, following, saved, mine] = [data.continue, data.following, data.saved, data.mine].map(list => list.filter(passes));
     const mineMore = (data.mine_accounts || []).find(a => a.has_more);
+    const pendingLists = (data.leisure_lists || []).filter(l => l.counts && l.counts.pending > 0);
+    setLeisureBadge(data.leisure_pending || 0);
+    const leisureStrip = pendingLists.length ? el('div', { class: 'leisure-strip' },
+      el('div', { class: 'grow' },
+        el('strong', {}, '休闲专栏 · 个人推荐候选'),
+        el('span', { class: 'muted' }, ` · ${pendingLists[0].title}（待筛选 ${data.leisure_pending} 个${pendingLists[0].counts.picked ? `，已选想看 ${pendingLists[0].counts.picked} 个` : ''}）`)),
+      el('a', { class: 'button primary', href: '#/leisure' }, '去筛选 →')) : null;
     body.replaceChildren(...[
+      leisureStrip,
       going.length ? section('继续看', going, '') : null,
       followingSection(data, following, filtering, none, refresh, loadMore, dismiss, draw),
       section('我挑的视频', saved, filtering ? none : watchFirst()),
@@ -247,6 +255,195 @@ async function homePage(id) {
     ].filter(Boolean));
   };
   if (await show()) poll(show, 3000);
+}
+
+// ---------- leisure / personal picks ----------
+const leisureState = { listId: null, status: 'pending', tag: null, text: '', showNew: false, showAdd: false };
+function setLeisureBadge(n) {
+  const badge = document.getElementById('leisure-count');
+  if (!badge) return;
+  badge.textContent = n; badge.hidden = !n; badge.setAttribute('aria-label', `${n} 个待筛选`);
+}
+async function countLeisure() {
+  const data = await api('/api/leisure');
+  setLeisureBadge(data.pending_total || 0);
+}
+function pickCard(listId, item, onStatus, onRemove) {
+  const link = watchLink(item.bvid, item.resume ? item.resume.page : 1);
+  const statusLabel = { pending: '', picked: '已选想看', dismissed: '已取消' }[item.status] || '';
+  const actions = [];
+  if (item.status === 'pending') {
+    actions.push(
+      action('我想看', () => onStatus(item, 'picked'), 'primary'),
+      action('取消', () => onStatus(item, 'dismissed'), 'plain danger'),
+    );
+  } else if (item.status === 'picked') {
+    actions.push(
+      el('a', { class: 'button primary', href: link }, '去观看'),
+      action('移回待选', () => onStatus(item, 'pending'), ''),
+      action('取消', () => onStatus(item, 'dismissed'), 'plain danger'),
+    );
+  } else {
+    actions.push(
+      action('恢复待选', () => onStatus(item, 'pending'), ''),
+      action('我想看', () => onStatus(item, 'picked'), 'plain'),
+      action('彻底移出', () => onRemove(item), 'plain danger'),
+    );
+  }
+  return el('article', { class: `card pick-card status-${item.status}` },
+    el('a', { class: 'cover', href: link, tabindex: '-1', 'aria-hidden': 'true' }, image(item.cover),
+      (item.tag || statusLabel) && el('span', { class: `badge left${item.status === 'picked' ? ' ok' : ''}` }, item.status === 'picked' ? `✓ ${item.tag || statusLabel}` : item.tag),
+      el('span', { class: 'badge' }, item.part_count > 1 ? `${item.part_count} 集 · ${clock(item.duration)}` : clock(item.duration))),
+    el('a', { class: 'title', href: link }, item.title),
+    el('div', { class: 'meta' },
+      el('span', { class: 'muted' }, `${item.owner_name || 'B 站 UP 主'}${item.published ? ` · ${day(item.published)}` : ''}`),
+      el('a', { class: 'muted link', href: `https://www.bilibili.com/video/${item.bvid}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')),
+    item.note && el('div', { class: 'pick-note' }, item.note),
+    el('div', { class: 'pick-actions' }, ...actions));
+}
+async function leisurePage(id) {
+  document.title = '休闲专栏 - ChatBili';
+  let data = { lists: [], pending_total: 0 };
+  const load = async () => {
+    data = await api('/api/leisure');
+    if (!sameRoute(id)) return;
+    setLeisureBadge(data.pending_total || 0);
+    draw();
+  };
+  const draw = () => {
+    const lists = data.lists || [];
+    if (!lists.some(l => l.id === leisureState.listId)) {
+      leisureState.listId = lists[0] ? lists[0].id : null;
+      leisureState.tag = null;
+      const first = lists[0];
+      if (first) leisureState.status = first.counts.pending > 0 ? 'pending' : (first.counts.picked > 0 ? 'picked' : 'all');
+    }
+    const active = lists.find(l => l.id === leisureState.listId) || null;
+    const head = el('div', { class: 'head' },
+      el('div', {},
+        el('h1', {}, '休闲专栏'),
+        el('p', { class: 'muted', style: 'margin:0' }, '个人推荐与临时候选清单：点「我想看」会自动加入「我挑的视频」，觉得不合适点「取消」即可筛选掉。')),
+      el('button', { type: 'button', class: leisureState.showNew ? '' : 'primary', onclick: () => { leisureState.showNew = !leisureState.showNew; draw(); } }, leisureState.showNew ? '收起表单' : '+ 新建清单'));
+
+    const newTitle = el('input', { type: 'text', placeholder: '清单名称，如：午休历史解说 / 每日推荐', maxlength: 80, required: true });
+    const newSub = el('input', { type: 'text', placeholder: '简短说明（可选），如：15–45 分钟解说类，内容不重复', maxlength: 240 });
+    const newForm = leisureState.showNew && form(el('form', { class: 'panel inline' }, newTitle, newSub, el('button', { class: 'primary' }, '创建临时清单')), async () => {
+      const created = await api('/api/leisure/lists', 'POST', { title: newTitle.value.trim(), subtitle: newSub.value.trim(), temporary: true });
+      leisureState.listId = created.id; leisureState.status = 'pending'; leisureState.tag = null; leisureState.showNew = false;
+      toast('已创建候选清单');
+      await load();
+    });
+
+    if (!lists.length) {
+      main.replaceChildren(head, ...(newForm ? [newForm] : []), el('div', { class: 'empty' }, '还没有休闲候选清单。点右上角「+ 新建清单」即可创建，或让我把推荐视频直接放进来。'));
+      return;
+    }
+
+    const listTabs = lists.length > 1 && el('div', { class: 'up-tabs', role: 'tablist', 'aria-label': '切换候选清单' }, lists.map(l => el('button', {
+      type: 'button', role: 'tab', class: 'up-tab', 'aria-selected': String(l.id === active.id),
+      onclick: () => { leisureState.listId = l.id; leisureState.tag = null; leisureState.status = l.counts.pending > 0 ? 'pending' : (l.counts.picked > 0 ? 'picked' : 'all'); draw(); },
+    }, el('span', { class: 'up-name' }, l.title), el('span', { class: 'up-count' }, `${l.counts.pending}/${l.counts.total}`))));
+
+    const c = active.counts;
+    const banner = el('div', { class: 'up-banner' },
+      el('div', { class: 'grow' },
+        el('div', { class: 'row' },
+          el('strong', {}, active.title),
+          active.temporary && el('span', { class: 'pill' }, '临时清单'),
+          el('span', { class: 'muted' }, `待筛选 ${c.pending} · 已选想看 ${c.picked} · 已取消 ${c.dismissed} · 共 ${c.total}`)),
+        active.subtitle && el('div', { class: 'muted', style: 'margin-top:4px' }, active.subtitle)),
+      el('div', { class: 'row' },
+        el('button', { type: 'button', onclick: () => { leisureState.showAdd = !leisureState.showAdd; draw(); } }, leisureState.showAdd ? '收起添加' : '+ 添加候选'),
+        c.dismissed > 0 && action(`清空已取消 (${c.dismissed})`, async () => {
+          await api(`/api/leisure/lists/${active.id}/dismissed`, 'DELETE');
+          toast('已清空取消项');
+          await load();
+        }, 'plain'),
+        action('删除此清单', async () => {
+          if (!confirm(`删除临时清单「${active.title}」？\n你已选入「我挑的视频」的内容会保留。`)) return;
+          await api(`/api/leisure/lists/${active.id}`, 'DELETE');
+          leisureState.listId = null;
+          toast('已删除清单');
+          await load();
+        }, 'plain danger')));
+
+    const addTarget = el('input', { type: 'text', placeholder: '粘贴 BV 号或视频链接', required: true });
+    const addTag = el('input', { type: 'text', placeholder: '分类标签（如：雍正王朝）', maxlength: 40, style: 'max-width:170px' });
+    const addNote = el('input', { type: 'text', placeholder: '推荐说明（可选）', maxlength: 240 });
+    const addForm = leisureState.showAdd && form(el('form', { class: 'panel inline' }, addTarget, addTag, addNote, el('button', { class: 'primary' }, '加入候选')), async () => {
+      await api(`/api/leisure/lists/${active.id}/items`, 'POST', { target: addTarget.value.trim(), tag: addTag.value.trim(), note: addNote.value.trim() });
+      addTarget.value = addNote.value = '';
+      toast('已加入候选清单');
+      await load();
+    });
+
+    const statuses = [['pending', `待筛选 ${c.pending}`], ['picked', `已选想看 ${c.picked}`], ['all', `全部 ${c.total}`], ['dismissed', `已取消 ${c.dismissed}`]];
+    const statusSeg = el('div', { class: 'seg', role: 'group', 'aria-label': '按筛选状态查看' },
+      statuses.map(([key, label]) => el('button', {
+        type: 'button', 'aria-pressed': String(leisureState.status === key),
+        onclick: () => { leisureState.status = key; draw(); },
+      }, label)));
+
+    const tagCounts = new Map();
+    for (const item of active.items) {
+      if (item.tag) tagCounts.set(item.tag, (tagCounts.get(item.tag) || 0) + 1);
+    }
+    if (leisureState.tag && !tagCounts.has(leisureState.tag)) leisureState.tag = null;
+
+    const search = el('input', { type: 'search', placeholder: '在标题、UP 主和备注里找', 'aria-label': '搜索候选视频' });
+    search.value = leisureState.text;
+    search.addEventListener('input', () => { leisureState.text = search.value; renderGrid(); });
+
+    const chip = (label, on, onclick) => el('button', { type: 'button', 'aria-pressed': String(on), onclick }, label);
+    const bar = el('div', { class: 'chips' },
+      statusSeg,
+      tagCounts.size > 1 && chip('全部主题', leisureState.tag === null, () => { leisureState.tag = null; draw(); }),
+      tagCounts.size > 1 && [...tagCounts].map(([t, n]) => chip(`${t} ${n}`, leisureState.tag === t, () => { leisureState.tag = leisureState.tag === t ? null : t; draw(); })),
+      search);
+
+    const gridWrap = el('div');
+    const onStatus = async (item, nextStatus) => {
+      const res = await api(`/api/leisure/lists/${active.id}/items/${item.bvid}`, 'PUT', { status: nextStatus, sync_saved: true });
+      item.status = nextStatus;
+      item.saved = !!res.saved;
+      active.counts = {
+        pending: active.items.filter(x => x.status === 'pending').length,
+        picked: active.items.filter(x => x.status === 'picked').length,
+        dismissed: active.items.filter(x => x.status === 'dismissed').length,
+        total: active.items.length,
+      };
+      data.pending_total = lists.reduce((sum, l) => sum + l.counts.pending, 0);
+      setLeisureBadge(data.pending_total);
+      toast(nextStatus === 'picked' ? '已加入「我想看」并同步到「我挑的视频」' : nextStatus === 'dismissed' ? '已取消（可在「已取消」中恢复）' : '已移回待筛选');
+      draw();
+    };
+    const onRemove = async item => {
+      await api(`/api/leisure/lists/${active.id}/items/${item.bvid}`, 'DELETE');
+      toast('已从清单移出');
+      await load();
+    };
+
+    const renderGrid = () => {
+      const q = leisureState.text.trim().toLowerCase();
+      const shown = active.items.filter(item =>
+        (leisureState.status === 'all' || item.status === leisureState.status)
+        && (!leisureState.tag || item.tag === leisureState.tag)
+        && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note}`.toLowerCase().includes(q)));
+      const emptyMsg = leisureState.status === 'pending'
+        ? (c.total ? '当前清单已全部筛选完！可以切换到「已选想看」开看，或删除此临时清单。' : '清单里还没有候选视频。')
+        : leisureState.status === 'picked'
+          ? '还没有选中的视频，在「待筛选」里点「我想看」即可加入。'
+          : leisureState.status === 'dismissed'
+            ? '没有取消的视频。'
+            : '没有符合筛选条件的视频。';
+      gridWrap.replaceChildren(shown.length
+        ? el('div', { class: 'grid pick-grid' }, shown.map(item => pickCard(active.id, item, onStatus, onRemove)))
+        : el('div', { class: 'empty' }, emptyMsg));
+    };
+    renderGrid();
+    main.replaceChildren(head, ...(newForm ? [newForm] : []), ...(listTabs ? [listTabs] : []), banner, ...(addForm ? [addForm] : []), bar, gridWrap);
+  };
+  await load();
 }
 
 // ---------- news ----------
@@ -557,6 +754,7 @@ async function navigate() {
   main.replaceChildren(el('p', { class: 'muted' }, '正在加载…')); scrollTo(0, 0);
   try {
     if (name === 'v') await watchPage(id, a, b);
+    else if (name === 'leisure') await leisurePage(id);
     else if (name === 'me') await spacePage(id, a);
     else if (name === 'news') await newsPage(id);
     else if (name === 'follows') await followsPage(id);
@@ -585,5 +783,6 @@ async function navigate() {
   addEventListener('hashchange', navigate);
   navigate();
   countUnread().catch(() => {});
-  setInterval(() => { if (!document.hidden) countUnread().catch(() => {}); }, 5 * 60 * 1000);
+  countLeisure().catch(() => {});
+  setInterval(() => { if (!document.hidden) { countUnread().catch(() => {}); countLeisure().catch(() => {}); } }, 5 * 60 * 1000);
 })();
