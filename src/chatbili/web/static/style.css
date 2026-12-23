@@ -30,7 +30,7 @@ section{margin-bottom:36px}.head{display:flex;align-items:center;gap:12px;margin
 .card .meta{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.card .meta button{padding:0 4px;font-size:13px}
 .empty{padding:20px;border:1px dashed var(--line);border-radius:8px;color:var(--muted)}
 .watch{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:24px}
-.player{aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden}.player iframe,.player>div,.player video{width:100%;height:100%;border:0;display:block}
+.player{position:relative;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden}.player iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block}.player>div,.player video{width:100%;height:100%;border:0;display:block}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}.panel+.panel{margin-top:16px}
 .info{margin:16px 0}.description{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0}
 .parts{max-height:420px;overflow:auto;margin:10px -8px 0}.parts a{display:flex;justify-content:space-between;gap:10px;padding:7px 8px;border-radius:6px}.parts a[aria-current]{background:var(--accent-soft);color:var(--accent)}.parts a span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

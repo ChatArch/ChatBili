@@ -488,3 +488,16 @@ def test_multi_origin_dispatch_supports_local_and_public_strictly(tmp_path):
     loopback = TestClient(multi_app, base_url="http://127.0.0.1:18097")
     assert loopback.get("/health").status_code == 200
     assert loopback.get("/").status_code == 400
+
+
+def test_static_player_assets_fix_ios_iframe_and_danmaku_binding(app):
+    c = client(app, "a")
+    js = c.get("/static/app.js").text
+    css = c.get("/static/style.css").text
+    # Online Bilibili iframe must override parent no-referrer so mobile Safari WebKit
+    # preserves player.bilibili.com referrer across mbplayer.html redirect.
+    assert "referrerpolicy: 'strict-origin-when-cross-origin'" in js
+    assert "danmakuClosed:" in js
+    # Cached Artplayer danmaku plugin expects option key `danmuku` bound to `danmaku`.
+    assert "danmuku: danmaku," in js
+    assert ".player iframe{position:absolute;inset:0;" in css

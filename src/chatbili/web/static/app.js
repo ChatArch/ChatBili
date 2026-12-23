@@ -581,7 +581,7 @@ function localPlayer(box, options, danmaku, danmuPrefs, onToggleDanmu) {
   const prefs = danmuPrefs || loadDanmuPrefs();
   const hasDanmu = !!(danmaku && window.artplayerPluginDanmuku);
   const plugins = hasDanmu ? [window.artplayerPluginDanmuku({
-    danmuku, emitter: false, speed: 7, opacity: 0.72,
+    danmuku: danmaku, emitter: false, speed: 7, opacity: 0.72,
     margin: [8, '50%'], synchronousPlayback: true, antiOverlap: true,
     fontSize: danmuFontSize(box.clientHeight, prefs.size),
     visible: prefs.on,
@@ -642,8 +642,18 @@ async function watchPage(id, bvid, pageText) {
   const online = () => {
     mode = 'online';
     activeArt = null;
-    const query = new URLSearchParams({ bvid, p: page, autoplay: 0, danmaku: danmuPrefs.on ? 1 : 0 });
-    box.replaceChildren(el('iframe', { src: `https://player.bilibili.com/player.html?${query}`, title: video.title, allow: 'fullscreen; autoplay; encrypted-media', allowfullscreen: true }));
+    const query = new URLSearchParams({
+      bvid, p: page, autoplay: 0,
+      danmaku: danmuPrefs.on ? 1 : 0,
+      danmakuClosed: danmuPrefs.on ? 'false' : 'true',
+    });
+    box.replaceChildren(el('iframe', {
+      src: `https://player.bilibili.com/player.html?${query}`,
+      title: video.title,
+      referrerpolicy: 'strict-origin-when-cross-origin',
+      allow: 'fullscreen; autoplay; encrypted-media',
+      allowfullscreen: true,
+    }));
   };
   const toggleDanmu = () => {
     danmuPrefs.on = !danmuPrefs.on;
