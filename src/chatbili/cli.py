@@ -99,5 +99,187 @@ def serve(host, port):
     uvicorn.run(create_app(), host=host, port=port, proxy_headers=False)
 
 
+def _open_leisure_store(home: str | None, user: str | None):
+    from chatbili.web.leisure import default_home, resolve_user_id
+    from chatbili.web.store import Store
+
+    home_dir = default_home(home)
+    home_dir.mkdir(parents=True, exist_ok=True)
+    store = Store(home_dir / "chatbili.sqlite3")
+    try:
+        user_id = resolve_user_id(home_dir, user, store=store)
+    except ValueError as exc:
+        store.close()
+        raise click.ClickException(str(exc)) from exc
+    return store, user_id
+
+
+@main.group("leisure")
+def leisure() -> None:
+    """Manage personal leisure recommendation candidate lists."""
+
+
+@leisure.command("lists")
+@click.option("--home", type=click.Path(file_okay=False), help="ChatBili home directory (default: $CHATBILI_HOME or ~/.chatarch/chatbili).")
+@click.option("--user", help="Target ChatBili username or user_id (auto-detected if single user).")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def leisure_lists(home, user, as_json):
+    """List leisure recommendation candidate lists."""
+    import json
+
+    store, user_id = _open_leisure_store(home, user)
+    try:
+        rows = store.pick_lists(user_id)
+    finally:
+        store.close()
+    if as_json:
+        click.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        click.echo("No leisure candidate lists.")
+        return
+    for row in rows:
+        c = row["counts"]
+        temp = "temp" if row["temporary"] else "perm"
+        click.echo(f"{row['id']}  [{temp}]  pending={c['pending']} picked={c['picked']} dismissed={c['dismissed']}  {row['title']}")
+
+
+@leisure.command("create")
+@click.argument("title")
+@click.option("--id", "list_id", help="Custom list id (4-48 letters/digits/_/-).")
+@click.option("--subtitle", default="", help="Short list description.")
+@click.option("--permanent", is_flag=True, help="Mark list as non-temporary.")
+@click.option("--home", type=click.Path(file_okay=False), help="ChatBili home directory.")
+@click.option("--user", help="Target ChatBili username or user_id.")
+def leisure_create(title, list_id, subtitle, permanent, home, user):
+    """Create or update a leisure candidate list."""
+    import re
+    import secrets
+
+    cid = (list_id or secrets.token_hex(8)).strip()
+    if not re.fullmatch(r"[0-9A-Za-z_-]{4,48}", cid):
+        raise click.ClickException("List id must be 4-48 characters of letters, digits, '_' or '-'.")
+    store, user_id = _open_leisure_store(home, user)
+    try:
+        store.create_pick_list(user_id, cid, title.strip(), subtitle=subtitle.strip(), temporary=not permanent)
+    finally:
+        store.close()
+    click.echo(cid)
+
+
+@leisure.command("import")
+@click.argument("list_id")
+@click.argument("source", required=False, default="-")
+@click.option("--title", help="Auto-create/update the list title if missing.")
+@click.option("--subtitle", default="", help="List subtitle when auto-creating.")
+@click.option("--tag", default="", help="Default tag applied to imported items.")
+@click.option("--min-minutes", type=float, help="Skip videos shorter than this many minutes.")
+@click.option("--max-minutes", type=float, help="Skip videos longer than this many minutes.")
+@click.option("--home", type=click.Path(file_okay=False), help="ChatBili home directory.")
+@click.option("--user", help="Target ChatBili username or user_id.")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON result.")
+def leisure_import(list_id, source, title, subtitle, tag, min_minutes, max_minutes, home, user, as_json):
+    """Batch-import BV ids, URLs, Markdown tables, or catalog JSON into a list."""
+    import json
+    from pathlib import Path
+    import re
+    import sys
+
+    from chatbili.web.leisure import import_batch, parse_catalog_payload
+
+    if not re.fullmatch(r"[0-9A-Za-z_-]{4,48}", list_id):
+        raise click.ClickException("List id must be 4-48 characters of letters, digits, '_' or '-'.")
+    if source == "-":
+        raw = sys.stdin.read()
+    elif Path(source).is_file():
+        raw = Path(source).read_text(encoding="utf-8")
+    else:
+        raw = source
+
+    meta, entries = parse_catalog_payload(raw, default_tag=tag)
+    if not entries:
+        raise click.ClickException("No BV ids or Bilibili video links found in input.")
+
+    store, user_id = _open_leisure_store(home, user)
+    try:
+        existing = store.pick_list(user_id, list_id)
+        resolved_title = (title or meta.get("title") or "").strip()
+        resolved_sub = (subtitle or meta.get("subtitle") or "").strip()
+        if existing is None:
+            if not resolved_title:
+                raise click.ClickException(f"List {list_id!r} does not exist; pass --title or include title in catalog JSON.")
+            store.create_pick_list(
+                user_id, list_id, resolved_title,
+                subtitle=resolved_sub,
+                kind=str(meta.get("kind") or "leisure"),
+                temporary=bool(meta.get("temporary", True)),
+            )
+        elif title or subtitle:
+            store.create_pick_list(
+                user_id, list_id, resolved_title or existing["title"],
+                subtitle=resolved_sub or (existing["subtitle"] or ""),
+                kind=existing["kind"] or "leisure",
+                temporary=bool(existing["temporary"]),
+            )
+        min_sec = int(min_minutes * 60) if min_minutes is not None else None
+        max_sec = int(max_minutes * 60) if max_minutes is not None else None
+        result = import_batch(store, user_id, list_id, entries, min_duration=min_sec, max_duration=max_sec)
+    finally:
+        store.close()
+
+    if as_json:
+        click.echo(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        click.echo(f"added={len(result.added)} skipped={len(result.skipped)} errors={len(result.errors)}")
+        for err in result.errors:
+            click.echo(f"ERROR {err['target']}: {err['error']}", err=True)
+
+
+@leisure.command("export")
+@click.argument("list_id")
+@click.option("--status", type=click.Choice(["all", "pending", "picked", "dismissed"]), default="all", show_default=True, help="Filter exported items by status.")
+@click.option("--format", "fmt", type=click.Choice(["json", "text"]), default="json", show_default=True, help="Output format.")
+@click.option("-o", "--output", "output_path", type=click.Path(dir_okay=False), help="Write output to a file instead of stdout.")
+@click.option("--home", type=click.Path(file_okay=False), help="ChatBili home directory.")
+@click.option("--user", help="Target ChatBili username or user_id.")
+def leisure_export(list_id, status, fmt, output_path, home, user):
+    """Export a leisure candidate list with BV ids and screening statuses."""
+    import json
+    from pathlib import Path
+
+    from chatbili.web.leisure import export_list, format_list_text
+
+    store, user_id = _open_leisure_store(home, user)
+    try:
+        try:
+            exported = export_list(store, user_id, list_id, status=status)
+        except KeyError as exc:
+            raise click.ClickException(f"List not found: {list_id}") from exc
+    finally:
+        store.close()
+
+    rendered = json.dumps(exported, ensure_ascii=False, indent=2) if fmt == "json" else format_list_text(exported)
+    if output_path:
+        Path(output_path).write_text(rendered + "\n", encoding="utf-8")
+    else:
+        click.echo(rendered)
+
+
+@leisure.command("delete")
+@click.argument("list_id")
+@click.option("--home", type=click.Path(file_okay=False), help="ChatBili home directory.")
+@click.option("--user", help="Target ChatBili username or user_id.")
+def leisure_delete(list_id, home, user):
+    """Delete a leisure candidate list (keeps videos already saved)."""
+    store, user_id = _open_leisure_store(home, user)
+    try:
+        removed = store.delete_pick_list(user_id, list_id)
+    finally:
+        store.close()
+    if not removed:
+        raise click.ClickException(f"List not found: {list_id}")
+    click.echo(f"deleted {list_id}")
+
+
 if __name__ == "__main__":
     main()

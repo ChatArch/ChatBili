@@ -65,7 +65,8 @@ chatlogin users bootstrap <username> --instance ChatBili --home ~/.chatarch/chat
 chatbili serve
 ```
 
-- **Home**: continue watching, followed uploaders, chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
+- **Home**: continue watching, followed uploaders (with horizontal uploader tabs and grouped / mixed view switching), chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
+- **Leisure column**: manage temporary personal recommendation candidate lists with batch import (BV ids, URLs, Markdown tables, or catalog JSON), copyable BV badges, one-click pick (syncs to chosen videos) / dismiss screening, and JSON/text export.
 - **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
 - **My space**: your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore. Bind your own Bilibili accounts by UID in its settings.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
@@ -73,6 +74,16 @@ chatbili serve
 - **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.
 
 Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pauses and is retried after 20 minutes.
+
+### Leisure Candidate Lists CLI
+
+```bash
+chatbili leisure lists                                        # List candidate lists for the user
+chatbili leisure create "Lunch History" --id 20261224-lunch   # Create a temporary candidate list
+chatbili leisure import 20261224-lunch catalog.json --min-minutes 15 --max-minutes 45 --json
+chatbili leisure export 20261224-lunch --status picked --format text
+chatbili leisure delete 20261224-lunch                        # Delete temporary list (keeps saved videos)
+```
 
 | Variable | Purpose | Default |
 | --- | --- | --- |

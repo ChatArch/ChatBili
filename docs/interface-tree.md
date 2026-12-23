@@ -26,6 +26,18 @@ chatbili.download
 └── BiliDownloadError                     # 解析短链或下载失败
 ```
 
+## 休闲推荐候选清单管理
+
+```text
+chatbili.web.leisure
+├── parse_batch_entries(raw, *, default_tag="") -> list[BatchEntry]
+├── parse_catalog_payload(raw, *, default_tag="") -> tuple[dict, list[BatchEntry]]
+├── import_batch(store, user, list_id, entries, *, fetcher, min_duration, max_duration, pause) -> BatchResult
+├── export_list(store, user, list_id, *, status="all") -> dict
+├── format_list_text(exported) -> str
+└── resolve_user_id(home, user=None, *, store=None, login_instance=None) -> str
+```
+
 ## 更新清单
 
 - 每个实质 CLI 命令都要能映射到 importable API。

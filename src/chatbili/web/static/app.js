@@ -79,7 +79,9 @@ function card(video, onDismiss, { label = '不感兴趣', page, note } = {}) {
 const section = (title, videos, empty, extra, onDismiss) => el('section', {}, el('div', { class: 'head' }, el('h2', {}, title), extra),
   videos.length ? el('div', { class: 'grid' }, videos.map(video => card(video, onDismiss))) : el('div', { class: 'empty' }, empty));
 
-const filter = { topic: null, text: '', unseen: false };
+const loadHomeView = () => { try { return localStorage.getItem('chatbili.homeView') === 'mixed' ? 'mixed' : 'grouped'; } catch { return 'grouped'; } };
+const saveHomeView = value => { try { localStorage.setItem('chatbili.homeView', value); } catch { /* ignore */ } };
+const filter = { topic: null, text: '', unseen: false, uploader: null, homeView: loadHomeView(), expanded: new Set(), pageLimit: {} };
 function filterBar(topics, redraw) {
   const chip = (label, on, change) => { const b = el('button', { type: 'button', 'aria-pressed': String(on) }, label); b.addEventListener('click', () => { change(); redraw(); }); return b; };
   const search = el('input', { type: 'search', placeholder: '在标题和 UP 主里找', 'aria-label': '筛选视频' });
@@ -93,6 +95,122 @@ function filterBar(topics, redraw) {
 const passes = v => (filter.topic === null || v.topics.includes(filter.topic)) && (!filter.unseen || !v.done)
   && `${v.title} ${v.owner_name}`.toLowerCase().includes(filter.text.trim().toLowerCase());
 
+const uploaderChar = name => (name || 'U').trim().slice(0, 1).toUpperCase();
+const catalogText = (shown, u, filtering) => {
+  if (!filtering && u.total && u.total > u.stored) return `已收录 ${u.stored} / 共 ${u.total} 个视频`;
+  return `${shown} 个视频`;
+};
+function buildUploaders(data, following) {
+  const map = new Map();
+  for (const u of data.uploaders || []) map.set(u.id, { ...u, stored: u.stored || 0, videos: [] });
+  for (const v of data.following) {
+    if (!map.has(v.owner_id)) map.set(v.owner_id, { id: v.owner_id, name: v.owner_name, error: null, refreshing: false, stored: 0, total: null, complete: true, has_more: false, videos: [] });
+    const entry = map.get(v.owner_id);
+    if (!entry.name && v.owner_name) entry.name = v.owner_name;
+    if (!entry.stored) entry.stored += 1;
+  }
+  for (const v of following) {
+    if (map.has(v.owner_id)) map.get(v.owner_id).videos.push(v);
+  }
+  return [...map.values()].map(u => ({ ...u, name: u.name || `UID ${u.id}`, stored: Math.max(u.stored, u.videos.length) }));
+}
+
+function pagerFoot(key, shownCount, totalCount, step, redraw) {
+  if (shownCount >= totalCount) return null;
+  const left = totalCount - shownCount;
+  return el('div', { class: 'more-bar' },
+    el('button', { type: 'button', onclick: () => { filter.pageLimit[key] = shownCount + step; redraw(true); } }, `显示更多（还有 ${left} 个）`),
+    left > step && el('button', { type: 'button', class: 'plain', onclick: () => { filter.pageLimit[key] = totalCount; redraw(true); } }, '全部显示'));
+}
+
+function followingSection(data, following, filtering, none, refresh, loadMore, dismiss, redraw) {
+  const uploaders = buildUploaders(data, following);
+  if (filter.uploader !== null && !uploaders.some(u => u.id === filter.uploader)) filter.uploader = null;
+  const setMode = mode => { filter.homeView = mode; filter.uploader = null; saveHomeView(mode); redraw(true); };
+  const pickUploader = uid => { filter.uploader = uid; redraw(true); };
+
+  const modeSwitch = uploaders.length > 0 && el('div', { class: 'seg', role: 'group', 'aria-label': '首页关注展示方式' },
+    el('button', { type: 'button', 'aria-pressed': String(filter.uploader === null && filter.homeView === 'grouped'), onclick: () => setMode('grouped') }, '按 UP 主'),
+    el('button', { type: 'button', 'aria-pressed': String(filter.uploader === null && filter.homeView === 'mixed'), onclick: () => setMode('mixed') }, '全部混合'));
+
+  const head = el('div', { class: 'head' }, el('h2', {}, '关注的 UP 主'), modeSwitch,
+    el('div', { class: 'row' }, [
+      !data.refreshing && data.refresh_error && following.length ? el('span', { class: 'muted' }, '部分 UP 主未能更新') : null,
+      data.hidden_count ? el('span', { class: 'muted' }, `屏蔽了 ${data.hidden_count} 个`) : null,
+    ].filter(Boolean), refresh));
+
+  const tabs = uploaders.length > 0 && el('div', { class: 'up-tabs', role: 'tablist', 'aria-label': '按 UP 主切换' },
+    el('button', { type: 'button', role: 'tab', class: 'up-tab', 'aria-selected': String(filter.uploader === null), onclick: () => pickUploader(null) },
+      el('span', { class: 'up-name' }, '全部'), el('span', { class: 'up-count' }, String(following.length))),
+    uploaders.map(u => {
+      const tip = u.error && !u.refreshing ? `${u.name}（${u.error}）` : (u.total && u.total > u.stored ? `${u.name} · 已收录 ${u.stored} / 共 ${u.total}` : u.name);
+      const countText = u.refreshing && !u.videos.length ? '…' : (!filtering && u.total && u.total > u.stored ? `${u.videos.length}/${u.total}` : String(u.videos.length));
+      return el('button', {
+        type: 'button', role: 'tab', class: 'up-tab', title: tip,
+        'aria-selected': String(filter.uploader === u.id), onclick: () => pickUploader(u.id),
+      }, el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
+        el('span', { class: 'up-name' }, u.name),
+        el('span', { class: 'up-count' }, countText));
+    }));
+
+  const moreBtn = (u, cls = '') => u.has_more && action(u.refreshing ? '正在加载更早视频…' : '加载更早视频', () => loadMore(u.id), cls);
+
+  let content;
+  if (!uploaders.length && !following.length) {
+    content = el('div', { class: 'empty' }, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { class: 'link', href: '#/follows' }, '关注'), ' 添加 UP 主。'));
+  } else if (filter.uploader !== null) {
+    const active = uploaders.find(u => u.id === filter.uploader);
+    const key = `up:${active.id}`;
+    const limit = filter.pageLimit[key] || 24;
+    const slice = active.videos.slice(0, limit);
+    const sub = el('div', { class: 'up-banner' },
+      el('span', { class: 'up-dot big', 'aria-hidden': 'true' }, uploaderChar(active.name)),
+      el('div', { class: 'grow' }, el('strong', {}, active.name),
+        el('span', { class: 'muted' }, ` · ${catalogText(active.videos.length, active, filtering)}${active.refreshing ? ' · 正在读取…' : active.error ? ` · ${active.error}` : ''}`)),
+      el('div', { class: 'row' },
+        moreBtn(active, 'primary'),
+        el('a', { class: 'button', href: `https://space.bilibili.com/${active.id}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站主页 ↗'),
+        el('button', { type: 'button', onclick: () => pickUploader(null) }, '返回全部')));
+    const grid = active.videos.length
+      ? el('div', {}, el('div', { class: 'grid' }, slice.map(v => card(v, dismiss, { note: day(v.published) }))),
+        pagerFoot(key, slice.length, active.videos.length, 24, redraw),
+        active.has_more && slice.length >= active.videos.length && el('div', { class: 'more-bar' }, moreBtn(active)))
+      : el('div', { class: 'empty' }, filtering ? '这位 UP 主没有符合筛选条件的视频。' : active.refreshing ? '正在读取这位 UP 主的最新视频…' : active.error || '这位 UP 主暂时还没有可显示的视频。');
+    content = el('div', {}, sub, grid);
+  } else if (filter.homeView === 'mixed') {
+    const key = 'mixed';
+    const limit = filter.pageLimit[key] || 40;
+    const slice = following.slice(0, limit);
+    content = following.length
+      ? el('div', {}, el('div', { class: 'grid' }, slice.map(v => card(v, dismiss))), pagerFoot(key, slice.length, following.length, 40, redraw))
+      : el('div', { class: 'empty' }, filtering ? none : data.refreshing ? '正在读取最新视频…' : data.refresh_error || '还没有内容。');
+  } else {
+    const groups = filtering ? uploaders.filter(u => u.videos.length > 0) : uploaders;
+    const FOLD = 4;
+    content = groups.length ? el('div', { class: 'up-groups' }, groups.map(u => {
+      const expanded = filtering || filter.expanded.has(u.id);
+      const shown = expanded ? u.videos.slice(0, 24) : u.videos.slice(0, FOLD);
+      const more = !filtering && u.videos.length > FOLD;
+      return el('div', { class: 'up-group' },
+        el('div', { class: 'up-group-head' },
+          el('button', { type: 'button', class: 'up-group-title', onclick: () => pickUploader(u.id) },
+            el('span', { class: 'up-dot', 'aria-hidden': 'true' }, uploaderChar(u.name)),
+            el('strong', {}, u.name),
+            el('span', { class: 'muted' }, catalogText(u.videos.length, u, filtering))),
+          u.refreshing ? el('span', { class: 'muted' }, '正在更新…') : u.error ? el('span', { class: 'muted' }, u.error) : null,
+          el('div', { class: 'row up-group-actions' },
+            moreBtn(u, 'plain'),
+            more && el('button', { type: 'button', class: 'plain', onclick: () => { if (u.videos.length > 24 && !expanded) { pickUploader(u.id); return; } if (filter.expanded.has(u.id)) filter.expanded.delete(u.id); else filter.expanded.add(u.id); redraw(true); } }, expanded ? '收起' : (u.videos.length > 24 ? `查看全部 (${u.videos.length})` : `展开全部 (${u.videos.length})`)),
+            el('button', { type: 'button', class: 'plain', onclick: () => pickUploader(u.id) }, '只看 TA'),
+            el('a', { class: 'muted link', href: `https://space.bilibili.com/${u.id}`, target: '_blank', rel: 'noopener noreferrer' }, '空间 ↗'))),
+        shown.length
+          ? el('div', { class: 'grid' }, shown.map(v => card(v, dismiss, { note: day(v.published) })))
+          : el('div', { class: 'empty' }, u.refreshing ? '正在读取最新视频…' : u.error || '暂时还没有视频。'));
+    })) : el('div', { class: 'empty' }, filtering ? none : '还没有内容。');
+  }
+  return el('section', {}, head, tabs, content);
+}
+
 const watchFirst = () => el('span', {}, '在上方粘贴 BV 号或链接，视频就会放到这里。');
 async function homePage(id) {
   const chips = el('div'), body = el('div');
@@ -105,6 +223,12 @@ async function homePage(id) {
     draw(chips.contains(document.activeElement));
     return data.refreshing;
   };
+  const loadMore = async uploaderId => {
+    await api(`/api/follows/${uploaderId}/more`, 'POST');
+    toast('已开始读取更早的视频…');
+    poll(show, 2000);
+    await show();
+  };
   const draw = keepChips => {
     if (!keepChips) chips.replaceChildren(filterBar(data.topics, draw));
     const filtering = filter.topic !== null || filter.unseen || filter.text.trim();
@@ -113,14 +237,247 @@ async function homePage(id) {
     const refresh = action(data.refreshing ? '正在更新…' : '检查更新', async () => { await api('/api/refresh', 'POST'); poll(show, 1500); });
     if (data.refreshing) refresh.setAttribute('aria-busy', 'true');
     const [going, following, saved, mine] = [data.continue, data.following, data.saved, data.mine].map(list => list.filter(passes));
+    const mineMore = (data.mine_accounts || []).find(a => a.has_more);
+    const pendingLists = (data.leisure_lists || []).filter(l => l.counts && l.counts.pending > 0);
+    setLeisureBadge(data.leisure_pending || 0);
+    const leisureStrip = pendingLists.length ? el('div', { class: 'leisure-strip' },
+      el('div', { class: 'grow' },
+        el('strong', {}, '休闲专栏 · 个人推荐候选'),
+        el('span', { class: 'muted' }, ` · ${pendingLists[0].title}（待筛选 ${data.leisure_pending} 个${pendingLists[0].counts.picked ? `，已选想看 ${pendingLists[0].counts.picked} 个` : ''}）`)),
+      el('a', { class: 'button primary', href: '#/leisure' }, '去筛选 →')) : null;
     body.replaceChildren(...[
+      leisureStrip,
       going.length ? section('继续看', going, '') : null,
-      section('关注的 UP 主', following, filtering ? none : !data.refreshing && data.refresh_error ? data.refresh_error : data.refreshing ? '正在读取最新视频…' : el('span', {}, '还没有内容。去 ', el('a', { href: '#/follows' }, '关注'), ' 添加 UP 主。'), el('div', { class: 'row' }, [!data.refreshing && data.refresh_error && following.length ? el('span', { class: 'muted' }, '部分 UP 主未能更新') : null, data.hidden_count ? el('span', { class: 'muted' }, `屏蔽了 ${data.hidden_count} 个`) : null].filter(Boolean), refresh), dismiss),
+      followingSection(data, following, filtering, none, refresh, loadMore, dismiss, draw),
       section('我挑的视频', saved, filtering ? none : watchFirst()),
-      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { href: '#/follows' }, '关注'), ' 里把自己的账号标为“我的账号”，已发布的视频就会显示在这里。')),
+      section('我的投稿', mine, filtering ? none : el('span', {}, '在 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), ' 里绑定自己的 B 站账号，已发布的视频就会显示在这里。'),
+        mineMore && action(mineMore.refreshing ? '正在加载…' : '加载更早投稿', () => loadMore(mineMore.id))),
     ].filter(Boolean));
   };
   if (await show()) poll(show, 3000);
+}
+
+// ---------- leisure / personal picks ----------
+const leisureState = { listId: null, status: 'pending', tag: null, text: '', showNew: false, showAdd: false };
+function setLeisureBadge(n) {
+  const badge = document.getElementById('leisure-count');
+  if (!badge) return;
+  badge.textContent = n; badge.hidden = !n; badge.setAttribute('aria-label', `${n} 个待筛选`);
+}
+async function countLeisure() {
+  const data = await api('/api/leisure');
+  setLeisureBadge(data.pending_total || 0);
+}
+function pickCard(listId, item, onStatus, onRemove) {
+  const link = watchLink(item.bvid, item.resume ? item.resume.page : 1);
+  const statusLabel = { pending: '', picked: '已选想看', dismissed: '已取消' }[item.status] || '';
+  const actions = [];
+  if (item.status === 'pending') {
+    actions.push(
+      action('我想看', () => onStatus(item, 'picked'), 'primary'),
+      action('取消', () => onStatus(item, 'dismissed'), 'plain danger'),
+    );
+  } else if (item.status === 'picked') {
+    actions.push(
+      el('a', { class: 'button primary', href: link }, '去观看'),
+      action('移回待选', () => onStatus(item, 'pending'), ''),
+      action('取消', () => onStatus(item, 'dismissed'), 'plain danger'),
+    );
+  } else {
+    actions.push(
+      action('恢复待选', () => onStatus(item, 'pending'), ''),
+      action('我想看', () => onStatus(item, 'picked'), 'plain'),
+      action('彻底移出', () => onRemove(item), 'plain danger'),
+    );
+  }
+  return el('article', { class: `card pick-card status-${item.status}` },
+    el('a', { class: 'cover', href: link, tabindex: '-1', 'aria-hidden': 'true' }, image(item.cover),
+      (item.tag || statusLabel) && el('span', { class: `badge left${item.status === 'picked' ? ' ok' : ''}` }, item.status === 'picked' ? `✓ ${item.tag || statusLabel}` : item.tag),
+      el('span', { class: 'badge' }, item.part_count > 1 ? `${item.part_count} 集 · ${clock(item.duration)}` : clock(item.duration))),
+    el('a', { class: 'title', href: link }, item.title),
+    el('div', { class: 'meta' },
+      el('span', { class: 'muted' }, `${item.owner_name || 'B 站 UP 主'}${item.published ? ` · ${day(item.published)}` : ''}`),
+      el('span', { class: 'bvid-wrap' },
+        el('button', {
+          type: 'button', class: 'bvid-chip', title: '点击复制 BV 号',
+          onclick: async () => { try { await navigator.clipboard.writeText(item.bvid); toast(`已复制 ${item.bvid}`); } catch { toast(item.bvid); } },
+        }, item.bvid),
+        el('a', { class: 'muted link', href: `https://www.bilibili.com/video/${item.bvid}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗'))),
+    item.note && el('div', { class: 'pick-note' }, item.note),
+    el('div', { class: 'pick-actions' }, ...actions));
+}
+async function leisurePage(id) {
+  document.title = '休闲专栏 - ChatBili';
+  let data = { lists: [], pending_total: 0 };
+  const load = async () => {
+    data = await api('/api/leisure');
+    if (!sameRoute(id)) return;
+    setLeisureBadge(data.pending_total || 0);
+    draw();
+  };
+  const draw = () => {
+    const lists = data.lists || [];
+    if (!lists.some(l => l.id === leisureState.listId)) {
+      leisureState.listId = lists[0] ? lists[0].id : null;
+      leisureState.tag = null;
+      const first = lists[0];
+      if (first) leisureState.status = first.counts.pending > 0 ? 'pending' : (first.counts.picked > 0 ? 'picked' : 'all');
+    }
+    const active = lists.find(l => l.id === leisureState.listId) || null;
+    const head = el('div', { class: 'head' },
+      el('div', {},
+        el('h1', {}, '休闲专栏'),
+        el('p', { class: 'muted', style: 'margin:0' }, '个人推荐与临时候选清单：点「我想看」会自动加入「我挑的视频」，觉得不合适点「取消」即可筛选掉。')),
+      el('button', { type: 'button', class: leisureState.showNew ? '' : 'primary', onclick: () => { leisureState.showNew = !leisureState.showNew; draw(); } }, leisureState.showNew ? '收起表单' : '+ 新建清单'));
+
+    const newTitle = el('input', { type: 'text', placeholder: '清单名称，如：午休历史解说 / 每日推荐', maxlength: 80, required: true });
+    const newSub = el('input', { type: 'text', placeholder: '简短说明（可选），如：15–45 分钟解说类，内容不重复', maxlength: 240 });
+    const newForm = leisureState.showNew && form(el('form', { class: 'panel inline' }, newTitle, newSub, el('button', { class: 'primary' }, '创建临时清单')), async () => {
+      const created = await api('/api/leisure/lists', 'POST', { title: newTitle.value.trim(), subtitle: newSub.value.trim(), temporary: true });
+      leisureState.listId = created.id; leisureState.status = 'pending'; leisureState.tag = null; leisureState.showNew = false;
+      toast('已创建候选清单');
+      await load();
+    });
+
+    if (!lists.length) {
+      main.replaceChildren(head, ...(newForm ? [newForm] : []), el('div', { class: 'empty' }, '还没有休闲候选清单。点右上角「+ 新建清单」即可创建，或让我把推荐视频直接放进来。'));
+      return;
+    }
+
+    const listTabs = lists.length > 1 && el('div', { class: 'up-tabs', role: 'tablist', 'aria-label': '切换候选清单' }, lists.map(l => el('button', {
+      type: 'button', role: 'tab', class: 'up-tab', 'aria-selected': String(l.id === active.id),
+      onclick: () => { leisureState.listId = l.id; leisureState.tag = null; leisureState.status = l.counts.pending > 0 ? 'pending' : (l.counts.picked > 0 ? 'picked' : 'all'); draw(); },
+    }, el('span', { class: 'up-name' }, l.title), el('span', { class: 'up-count' }, `${l.counts.pending}/${l.counts.total}`))));
+
+    const c = active.counts;
+    const banner = el('div', { class: 'up-banner' },
+      el('div', { class: 'grow' },
+        el('div', { class: 'row' },
+          el('strong', {}, active.title),
+          active.temporary && el('span', { class: 'pill' }, '临时清单'),
+          el('span', { class: 'muted' }, `待筛选 ${c.pending} · 已选想看 ${c.picked} · 已取消 ${c.dismissed} · 共 ${c.total}`)),
+        active.subtitle && el('div', { class: 'muted', style: 'margin-top:4px' }, active.subtitle)),
+      el('div', { class: 'row' },
+        el('button', { type: 'button', onclick: () => { leisureState.showAdd = !leisureState.showAdd; draw(); } }, leisureState.showAdd ? '收起导入' : '+ 批量导入 BV'),
+        action('复制当前 BV', async () => {
+          const q = leisureState.text.trim().toLowerCase();
+          const cur = active.items.filter(item =>
+            (leisureState.status === 'all' || item.status === leisureState.status)
+            && (!leisureState.tag || item.tag === leisureState.tag)
+            && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note} ${item.bvid}`.toLowerCase().includes(q)));
+          if (!cur.length) { toast('当前筛选下没有可复制的视频'); return; }
+          const lines = cur.map(it => [it.bvid, it.tag, it.note || it.title].filter(Boolean).join(' | ')).join('\n');
+          await navigator.clipboard.writeText(lines);
+          toast(`已复制 ${cur.length} 条 BV 清单`);
+        }, 'plain'),
+        el('a', { class: 'button plain', href: `/api/leisure/lists/${active.id}/export?status=${encodeURIComponent(leisureState.status)}`, target: '_blank', rel: 'noopener noreferrer' }, 'JSON'),
+        c.dismissed > 0 && action(`清空已取消 (${c.dismissed})`, async () => {
+          await api(`/api/leisure/lists/${active.id}/dismissed`, 'DELETE');
+          toast('已清空取消项');
+          await load();
+        }, 'plain'),
+        action('删除此清单', async () => {
+          if (!confirm(`删除临时清单「${active.title}」？\n你已选入「我挑的视频」的内容会保留。`)) return;
+          await api(`/api/leisure/lists/${active.id}`, 'DELETE');
+          leisureState.listId = null;
+          toast('已删除清单');
+          await load();
+        }, 'plain danger')));
+
+    const batchRaw = el('textarea', {
+      placeholder: '批量粘贴 BV 号、B 站链接、Markdown 表格或 JSON（每行支持：BV号 | 分类 | 备注）',
+      rows: 5, required: true,
+    });
+    const batchTag = el('input', { type: 'text', placeholder: '默认分类标签（可选，如：雍正王朝）', maxlength: 40 });
+    const batchMin = el('input', { type: 'number', min: 0, max: 600, step: 1, placeholder: '最小时长(分)', style: 'max-width:130px' });
+    const batchMax = el('input', { type: 'number', min: 0, max: 600, step: 1, placeholder: '最大时长(分)', style: 'max-width:130px' });
+    const batchStatus = el('span', { class: 'muted', role: 'status' });
+    const addForm = leisureState.showAdd && form(el('form', { class: 'panel batch-form' },
+      el('div', { class: 'muted', style: 'margin-bottom:8px' }, '支持单条或一次粘贴多条：纯 BV 号 / 视频链接 / 「BV号 | 主题 | 备注」 / Markdown 表格 / JSON，自动去重并补全封面与时长。'),
+      batchRaw,
+      el('div', { class: 'row', style: 'margin-top:10px' }, batchTag, batchMin, batchMax, el('button', { class: 'primary' }, '批量导入'), batchStatus)), async () => {
+      batchStatus.textContent = '正在读取 B 站信息并导入…';
+      const payload = {
+        raw: batchRaw.value,
+        default_tag: batchTag.value.trim(),
+        min_minutes: batchMin.value !== '' ? Number(batchMin.value) : null,
+        max_minutes: batchMax.value !== '' ? Number(batchMax.value) : null,
+      };
+      const res = await api(`/api/leisure/lists/${active.id}/items/batch`, 'POST', payload);
+      batchRaw.value = '';
+      const msg = `导入完成：新增 ${res.added.length} 条` + (res.skipped.length ? `，按时长跳过 ${res.skipped.length} 条` : '') + (res.errors.length ? `，失败 ${res.errors.length} 条` : '');
+      batchStatus.textContent = msg;
+      toast(msg);
+      await load();
+    });
+
+    const statuses = [['pending', `待筛选 ${c.pending}`], ['picked', `已选想看 ${c.picked}`], ['all', `全部 ${c.total}`], ['dismissed', `已取消 ${c.dismissed}`]];
+    const statusSeg = el('div', { class: 'seg', role: 'group', 'aria-label': '按筛选状态查看' },
+      statuses.map(([key, label]) => el('button', {
+        type: 'button', 'aria-pressed': String(leisureState.status === key),
+        onclick: () => { leisureState.status = key; draw(); },
+      }, label)));
+
+    const tagCounts = new Map();
+    for (const item of active.items) {
+      if (item.tag) tagCounts.set(item.tag, (tagCounts.get(item.tag) || 0) + 1);
+    }
+    if (leisureState.tag && !tagCounts.has(leisureState.tag)) leisureState.tag = null;
+
+    const search = el('input', { type: 'search', placeholder: '在标题、UP 主和备注里找', 'aria-label': '搜索候选视频' });
+    search.value = leisureState.text;
+    search.addEventListener('input', () => { leisureState.text = search.value; renderGrid(); });
+
+    const chip = (label, on, onclick) => el('button', { type: 'button', 'aria-pressed': String(on), onclick }, label);
+    const bar = el('div', { class: 'chips' },
+      statusSeg,
+      tagCounts.size > 1 && chip('全部主题', leisureState.tag === null, () => { leisureState.tag = null; draw(); }),
+      tagCounts.size > 1 && [...tagCounts].map(([t, n]) => chip(`${t} ${n}`, leisureState.tag === t, () => { leisureState.tag = leisureState.tag === t ? null : t; draw(); })),
+      search);
+
+    const gridWrap = el('div');
+    const onStatus = async (item, nextStatus) => {
+      const res = await api(`/api/leisure/lists/${active.id}/items/${item.bvid}`, 'PUT', { status: nextStatus, sync_saved: true });
+      item.status = nextStatus;
+      item.saved = !!res.saved;
+      active.counts = {
+        pending: active.items.filter(x => x.status === 'pending').length,
+        picked: active.items.filter(x => x.status === 'picked').length,
+        dismissed: active.items.filter(x => x.status === 'dismissed').length,
+        total: active.items.length,
+      };
+      data.pending_total = lists.reduce((sum, l) => sum + l.counts.pending, 0);
+      setLeisureBadge(data.pending_total);
+      toast(nextStatus === 'picked' ? '已加入「我想看」并同步到「我挑的视频」' : nextStatus === 'dismissed' ? '已取消（可在「已取消」中恢复）' : '已移回待筛选');
+      draw();
+    };
+    const onRemove = async item => {
+      await api(`/api/leisure/lists/${active.id}/items/${item.bvid}`, 'DELETE');
+      toast('已从清单移出');
+      await load();
+    };
+
+    const renderGrid = () => {
+      const q = leisureState.text.trim().toLowerCase();
+      const shown = active.items.filter(item =>
+        (leisureState.status === 'all' || item.status === leisureState.status)
+        && (!leisureState.tag || item.tag === leisureState.tag)
+        && (!q || `${item.title} ${item.owner_name} ${item.tag} ${item.note} ${item.bvid}`.toLowerCase().includes(q)));
+      const emptyMsg = leisureState.status === 'pending'
+        ? (c.total ? '当前清单已全部筛选完！可以切换到「已选想看」开看，或删除此临时清单。' : '清单里还没有候选视频。')
+        : leisureState.status === 'picked'
+          ? '还没有选中的视频，在「待筛选」里点「我想看」即可加入。'
+          : leisureState.status === 'dismissed'
+            ? '没有取消的视频。'
+            : '没有符合筛选条件的视频。';
+      gridWrap.replaceChildren(shown.length
+        ? el('div', { class: 'grid pick-grid' }, shown.map(item => pickCard(active.id, item, onStatus, onRemove)))
+        : el('div', { class: 'empty' }, emptyMsg));
+    };
+    renderGrid();
+    main.replaceChildren(head, ...(newForm ? [newForm] : []), ...(listTabs ? [listTabs] : []), banner, ...(addForm ? [addForm] : []), bar, gridWrap);
+  };
+  await load();
 }
 
 // ---------- news ----------
@@ -148,7 +505,7 @@ function spaceSettings(data, show) {
   const name = el('input', { type: 'text', 'aria-label': '昵称', maxlength: 40, required: true }); name.value = me.display_name || '';
   const uid = el('input', { type: 'text', 'aria-label': 'B 站 UID', placeholder: 'UID 或空间链接（space.bilibili.com/…）', required: true });
   return [
-    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '填 UID 就能绑定，不用登录 B 站，可以绑定多个。它们的公开投稿会显示在“投稿”里。'),
+    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '在这里管理自己的 B 站账号（当前填 UID 只读公开投稿，后续可接入 B 站扫码鉴权）。公开投稿会显示在“投稿”和首页“我的投稿”里。'),
       form(el('form', { class: 'inline' }, uid, el('button', { class: 'primary' }, '绑定')), async () => { await api('/api/follows', 'POST', { uploader: uid.value, mine: true }); await show(); toast('已绑定，正在读取投稿'); poll(() => show(true), 3000); }),
       data.accounts.length ? el('div', { class: 'list' }, data.accounts.map(a => el('div', { class: 'item' },
         el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`), el('div', { class: a.error && !a.refreshing ? 'error' : 'muted' }, a.refreshing ? '正在读取投稿…' : a.error || `UID ${a.id}`)),
@@ -294,22 +651,27 @@ async function watchPage(id, bvid, pageText) {
 // ---------- follows ----------
 async function followsPage(id) {
   const input = el('input', { type: 'text', 'aria-label': 'UP 主', placeholder: 'UP 主的 UID 或空间链接', required: true });
-  const mine = el('input', { type: 'checkbox' });
   const list = el('div');
   const show = async () => {
-    const rows = await api('/api/follows');
+    const rows = (await api('/api/follows')).filter(row => !row.mine);
     if (!sameRoute(id)) return false;
     list.replaceChildren(rows.length ? el('div', { class: 'list' }, rows.map(row => el('div', { class: 'item' },
-      el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`), row.mine ? el('span', { class: 'muted' }, ' · 我的账号') : null,
+      el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${row.id}`, target: '_blank', rel: 'noopener noreferrer' }, row.name || `UID ${row.id}`),
+        row.total ? el('span', { class: 'muted' }, ` · 已收录 ${row.stored} / 共 ${row.total}`) : (row.stored ? el('span', { class: 'muted' }, ` · ${row.stored} 个视频`) : null),
         el('div', { class: row.error && !row.refreshing ? 'error' : 'muted' }, row.refreshing ? '正在读取视频…' : row.error || `上次更新 ${new Date(row.checked * 1000).toLocaleString('zh-CN')}`)),
-      action(row.mine ? '取消我的账号' : '标为我的账号', async () => { await api('/api/follows', 'POST', { uploader: String(row.id), mine: !row.mine }); await show(); }),
-      action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何人。'));
+      row.has_more && action('加载更早', async () => { await api(`/api/follows/${row.id}/more`, 'POST'); toast('已开始读取更早的视频…'); if (await show()) poll(show, 2000); }),
+      action('取消关注', async () => { await api(`/api/follows/${row.id}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有关注任何 UP 主。'));
     return rows.some(row => row.refreshing);
   };
-  main.replaceChildren(el('h1', {}, '关注'), form(el('form', { class: 'inline' }, input, el('label', { class: 'check' }, mine, '这是我的账号'), el('button', { class: 'primary' }, '添加')), async () => {
-    await api('/api/follows', 'POST', { uploader: input.value, mine: mine.checked });
-    input.value = ''; mine.checked = false; if (await show()) poll(show, 2000);
-  }), list);
+  main.replaceChildren(
+    el('h1', {}, '关注'),
+    el('p', { class: 'muted' }, '这里只管理你关注的 UP 主；绑定自己的 B 站账号请前往 ', el('a', { class: 'link', href: '#/me/settings' }, '我的主页 · 设置'), '。'),
+    form(el('form', { class: 'inline' }, input, el('button', { class: 'primary' }, '添加')), async () => {
+      await api('/api/follows', 'POST', { uploader: input.value, mine: false });
+      input.value = ''; if (await show()) poll(show, 2000);
+    }),
+    list,
+  );
   if (await show()) poll(show, 2000);
 }
 
@@ -426,6 +788,7 @@ async function navigate() {
   main.replaceChildren(el('p', { class: 'muted' }, '正在加载…')); scrollTo(0, 0);
   try {
     if (name === 'v') await watchPage(id, a, b);
+    else if (name === 'leisure') await leisurePage(id);
     else if (name === 'me') await spacePage(id, a);
     else if (name === 'news') await newsPage(id);
     else if (name === 'follows') await followsPage(id);
@@ -454,5 +817,6 @@ async function navigate() {
   addEventListener('hashchange', navigate);
   navigate();
   countUnread().catch(() => {});
-  setInterval(() => { if (!document.hidden) countUnread().catch(() => {}); }, 5 * 60 * 1000);
+  countLeisure().catch(() => {});
+  setInterval(() => { if (!document.hidden) { countUnread().catch(() => {}); countLeisure().catch(() => {}); } }, 5 * 60 * 1000);
 })();

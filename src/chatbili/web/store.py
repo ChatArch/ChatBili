@@ -15,12 +15,14 @@ from chatbili.info import VideoInfo
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
   bvid TEXT PRIMARY KEY, title TEXT NOT NULL, cover TEXT, description TEXT, duration INTEGER,
-  published INTEGER, owner_id INTEGER, owner_name TEXT, parts TEXT NOT NULL);
+  published INTEGER, owner_id INTEGER, owner_name TEXT, parts TEXT NOT NULL,
+  hydrated INTEGER DEFAULT 1);
 CREATE INDEX IF NOT EXISTS videos_owner ON videos(owner_id, published);
 CREATE TABLE IF NOT EXISTS saved (
   user TEXT, bvid TEXT, added REAL, PRIMARY KEY (user, bvid));
 CREATE TABLE IF NOT EXISTS uploaders (
-  id INTEGER PRIMARY KEY, name TEXT, checked REAL DEFAULT 0, error TEXT);
+  id INTEGER PRIMARY KEY, name TEXT, checked REAL DEFAULT 0, error TEXT,
+  total INTEGER, next_page INTEGER DEFAULT 2, complete INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS follows (
   user TEXT, uploader INTEGER, mine INTEGER DEFAULT 0, added REAL, PRIMARY KEY (user, uploader));
 CREATE TABLE IF NOT EXISTS progress (
@@ -47,6 +49,16 @@ CREATE TABLE IF NOT EXISTS drafts (
   tags TEXT DEFAULT '', video TEXT, video_name TEXT, size INTEGER DEFAULT 0, cover TEXT,
   created REAL, updated REAL);
 CREATE INDEX IF NOT EXISTS drafts_user ON drafts(user, updated);
+CREATE TABLE IF NOT EXISTS pick_lists (
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT DEFAULT '',
+  kind TEXT DEFAULT 'leisure', temporary INTEGER DEFAULT 1, created REAL, updated REAL);
+CREATE INDEX IF NOT EXISTS pick_lists_user ON pick_lists(user, updated);
+CREATE TABLE IF NOT EXISTS pick_items (
+  list_id TEXT NOT NULL, user TEXT NOT NULL, bvid TEXT NOT NULL,
+  tag TEXT DEFAULT '', note TEXT DEFAULT '', status TEXT DEFAULT 'pending',
+  position INTEGER DEFAULT 0, added REAL, updated REAL,
+  PRIMARY KEY (list_id, bvid));
+CREATE INDEX IF NOT EXISTS pick_items_user ON pick_items(user, list_id, status, position);
 """
 
 
@@ -57,6 +69,20 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        migrations = (
+            ("videos", "hydrated", "INTEGER DEFAULT 1"),
+            ("uploaders", "total", "INTEGER"),
+            ("uploaders", "next_page", "INTEGER DEFAULT 2"),
+            ("uploaders", "complete", "INTEGER DEFAULT 0"),
+        )
+        with self._write() as db:
+            for table, column, spec in migrations:
+                cols = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
 
     def close(self) -> None:
         with self._lock:
@@ -75,18 +101,33 @@ class Store:
         return next(iter(self._all(sql, *args)), None)
 
     # videos -------------------------------------------------------------
-    def put_video(self, info: VideoInfo) -> None:
+    def put_video(self, info: VideoInfo, *, hydrated: bool = True) -> None:
         row = asdict(info)
         row["parts"] = json.dumps(row["parts"], ensure_ascii=False)
+        row["hydrated"] = int(hydrated)
         with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO videos VALUES (:bvid,:title,:cover,:description,:duration,"
-                ":published,:owner_id,:owner_name,:parts)", row)
+            if hydrated:
+                db.execute(
+                    "INSERT OR REPLACE INTO videos (bvid,title,cover,description,duration,published,"
+                    "owner_id,owner_name,parts,hydrated) VALUES (:bvid,:title,:cover,:description,"
+                    ":duration,:published,:owner_id,:owner_name,:parts,:hydrated)", row)
+            else:
+                db.execute(
+                    "INSERT INTO videos (bvid,title,cover,description,duration,published,owner_id,"
+                    "owner_name,parts,hydrated) VALUES (:bvid,:title,:cover,:description,:duration,"
+                    ":published,:owner_id,:owner_name,:parts,0) ON CONFLICT(bvid) DO UPDATE SET "
+                    "title=excluded.title, cover=CASE WHEN excluded.cover!='' THEN excluded.cover ELSE videos.cover END, "
+                    "duration=CASE WHEN videos.hydrated=1 THEN videos.duration ELSE excluded.duration END, "
+                    "published=CASE WHEN excluded.published>0 THEN excluded.published ELSE videos.published END, "
+                    "owner_id=excluded.owner_id, "
+                    "owner_name=CASE WHEN excluded.owner_name!='' THEN excluded.owner_name ELSE videos.owner_name END",
+                    row)
 
     @staticmethod
     def _video(row: dict | None) -> dict | None:
         if row:
             row["parts"] = json.loads(row["parts"])
+            row["hydrated"] = bool(row.get("hydrated", 1))
         return row
 
     def video(self, bvid: str) -> dict | None:
@@ -121,22 +162,58 @@ class Store:
 
     def follows(self, user: str) -> list[dict]:
         return self._all(
-            "SELECT u.*, f.mine FROM follows f JOIN uploaders u ON u.id=f.uploader "
+            "SELECT u.*, f.mine, "
+            "(SELECT COUNT(*) FROM videos v WHERE v.owner_id=u.id) AS stored_count "
+            "FROM follows f JOIN uploaders u ON u.id=f.uploader "
             "WHERE f.user=? ORDER BY f.mine DESC, f.added", user)
 
+    def uploader(self, uploader_id: int) -> dict | None:
+        return self._one("SELECT * FROM uploaders WHERE id=?", uploader_id)
+
     def due_uploaders(self, every: float, retry: float) -> list[int]:
-        """Followed uploaders whose list is old, or whose last attempt failed a while ago."""
+        """Followed uploaders whose list is old, unfinished backfill, or whose last attempt failed."""
         now = time.time()
         return [r["id"] for r in self._all(
             "SELECT id FROM uploaders WHERE id IN (SELECT uploader FROM follows) AND "
-            "checked < CASE WHEN error IS NULL THEN ? ELSE ? END ORDER BY checked", now - every, now - retry)]
+            "checked < CASE WHEN error IS NOT NULL THEN ? WHEN complete=0 THEN ? ELSE ? END "
+            "ORDER BY checked", now - retry, now - retry, now - every)]
 
-    def set_uploader(self, uploader: int, *, name: str | None, error: str | None) -> None:
+    def set_uploader(
+        self,
+        uploader: int,
+        *,
+        name: str | None,
+        error: str | None,
+        total: int | None = None,
+        next_page: int | None = None,
+        complete: bool | None = None,
+    ) -> None:
         with self._write() as db:
-            db.execute("UPDATE uploaders SET name=COALESCE(?,name), checked=?, error=? WHERE id=?",
-                       (name, time.time(), error, uploader))
+            db.execute(
+                "UPDATE uploaders SET name=COALESCE(?,name), checked=?, error=?, "
+                "total=COALESCE(?,total), next_page=COALESCE(?,next_page), "
+                "complete=COALESCE(?,complete) WHERE id=?",
+                (name, time.time(), error, total, next_page,
+                 None if complete is None else int(complete), uploader),
+            )
 
-    def feed(self, user: str, *, mine: bool, limit: int = 200) -> list[dict]:
+    def set_uploader_progress(
+        self,
+        uploader: int,
+        *,
+        name: str | None = None,
+        total: int | None = None,
+        next_page: int | None = None,
+        complete: bool | None = None,
+    ) -> None:
+        with self._write() as db:
+            db.execute(
+                "UPDATE uploaders SET name=COALESCE(?,name), total=COALESCE(?,total), "
+                "next_page=COALESCE(?,next_page), complete=COALESCE(?,complete) WHERE id=?",
+                (name, total, next_page, None if complete is None else int(complete), uploader),
+            )
+
+    def feed(self, user: str, *, mine: bool, limit: int = 2000) -> list[dict]:
         return [self._video(r) for r in self._all(
             "SELECT v.* FROM follows f JOIN videos v ON v.owner_id=f.uploader "
             "WHERE f.user=? AND f.mine=? AND NOT EXISTS (SELECT 1 FROM dismissed d "
@@ -329,3 +406,180 @@ class Store:
     def delete_draft(self, user: str, draft_id: str) -> bool:
         with self._write() as db:
             return db.execute("DELETE FROM drafts WHERE user=? AND id=?", (user, draft_id)).rowcount > 0
+
+    # leisure / personal recommendation candidate lists --------------------------
+    def create_pick_list(
+        self,
+        user: str,
+        list_id: str,
+        title: str,
+        *,
+        subtitle: str = "",
+        kind: str = "leisure",
+        temporary: bool = True,
+    ) -> None:
+        now = time.time()
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO pick_lists (id,user,title,subtitle,kind,temporary,created,updated) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "title=excluded.title, subtitle=excluded.subtitle, kind=excluded.kind, "
+                "temporary=excluded.temporary, updated=excluded.updated WHERE pick_lists.user=excluded.user",
+                (list_id, user, title, subtitle, kind, int(temporary), now, now),
+            )
+
+    def pick_lists(self, user: str) -> list[dict]:
+        rows = self._all(
+            "SELECT l.*, "
+            "SUM(CASE WHEN i.status='pending' THEN 1 ELSE 0 END) AS pending_count, "
+            "SUM(CASE WHEN i.status='picked' THEN 1 ELSE 0 END) AS picked_count, "
+            "SUM(CASE WHEN i.status='dismissed' THEN 1 ELSE 0 END) AS dismissed_count, "
+            "COUNT(i.bvid) AS total_count "
+            "FROM pick_lists l LEFT JOIN pick_items i ON i.list_id=l.id AND i.user=l.user "
+            "WHERE l.user=? GROUP BY l.id ORDER BY l.updated DESC, l.created DESC",
+            user,
+        )
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "subtitle": r["subtitle"] or "",
+                "kind": r["kind"] or "leisure",
+                "temporary": bool(r["temporary"]),
+                "created": r["created"],
+                "updated": r["updated"],
+                "counts": {
+                    "pending": int(r["pending_count"] or 0),
+                    "picked": int(r["picked_count"] or 0),
+                    "dismissed": int(r["dismissed_count"] or 0),
+                    "total": int(r["total_count"] or 0),
+                },
+            }
+            for r in rows
+        ]
+
+    def pick_list(self, user: str, list_id: str) -> dict | None:
+        row = self._one("SELECT * FROM pick_lists WHERE user=? AND id=?", user, list_id)
+        if not row:
+            return None
+        return {**row, "temporary": bool(row["temporary"])}
+
+    def delete_pick_list(self, user: str, list_id: str) -> bool:
+        with self._write() as db:
+            db.execute("DELETE FROM pick_items WHERE user=? AND list_id=?", (user, list_id))
+            return db.execute("DELETE FROM pick_lists WHERE user=? AND id=?", (user, list_id)).rowcount > 0
+
+    def add_pick_item(
+        self,
+        user: str,
+        list_id: str,
+        bvid: str,
+        *,
+        tag: str = "",
+        note: str = "",
+        status: str = "pending",
+        position: int | None = None,
+    ) -> None:
+        now = time.time()
+        with self._write() as db:
+            if position is None:
+                row = db.execute(
+                    "SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM pick_items WHERE user=? AND list_id=?",
+                    (user, list_id),
+                ).fetchone()
+                position = int(row["pos"])
+            db.execute(
+                "INSERT INTO pick_items (list_id,user,bvid,tag,note,status,position,added,updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(list_id,bvid) DO UPDATE SET "
+                "tag=CASE WHEN excluded.tag!='' THEN excluded.tag ELSE pick_items.tag END, "
+                "note=CASE WHEN excluded.note!='' THEN excluded.note ELSE pick_items.note END, "
+                "updated=excluded.updated WHERE pick_items.user=excluded.user",
+                (list_id, user, bvid, tag, note, status, position, now, now),
+            )
+            db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (now, user, list_id))
+
+    def pick_item(self, user: str, list_id: str, bvid: str) -> dict | None:
+        return self._one(
+            "SELECT * FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+            user, list_id, bvid,
+        )
+
+    def set_pick_status(self, user: str, list_id: str, bvid: str, status: str) -> str | None:
+        """Update item status and return previous status, or None if missing."""
+        now = time.time()
+        with self._write() as db:
+            row = db.execute(
+                "SELECT status FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+                (user, list_id, bvid),
+            ).fetchone()
+            if not row:
+                return None
+            prev = row["status"]
+            db.execute(
+                "UPDATE pick_items SET status=?, updated=? WHERE user=? AND list_id=? AND bvid=?",
+                (status, now, user, list_id, bvid),
+            )
+            db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (now, user, list_id))
+            return prev
+
+    def remove_pick_item(self, user: str, list_id: str, bvid: str) -> bool:
+        with self._write() as db:
+            changed = db.execute(
+                "DELETE FROM pick_items WHERE user=? AND list_id=? AND bvid=?",
+                (user, list_id, bvid),
+            ).rowcount > 0
+            if changed:
+                db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (time.time(), user, list_id))
+            return changed
+
+    def clear_dismissed_picks(self, user: str, list_id: str) -> int:
+        with self._write() as db:
+            removed = db.execute(
+                "DELETE FROM pick_items WHERE user=? AND list_id=? AND status='dismissed'",
+                (user, list_id),
+            ).rowcount
+            if removed:
+                db.execute("UPDATE pick_lists SET updated=? WHERE user=? AND id=?", (time.time(), user, list_id))
+            return removed
+
+    def pick_items(self, user: str, list_id: str) -> list[dict]:
+        rows = self._all(
+            "SELECT i.tag, i.note, i.status, i.position, i.added, i.updated, "
+            "v.bvid, v.title, v.cover, v.description, v.duration, v.published, "
+            "v.owner_id, v.owner_name, v.parts, v.hydrated "
+            "FROM pick_items i JOIN videos v USING (bvid) "
+            "WHERE i.user=? AND i.list_id=? ORDER BY i.position ASC, i.added ASC",
+            user, list_id,
+        )
+        result = []
+        for r in rows:
+            video = self._video({k: r[k] for k in (
+                "bvid", "title", "cover", "description", "duration",
+                "published", "owner_id", "owner_name", "parts", "hydrated",
+            )})
+            result.append({
+                "video": video,
+                "tag": r["tag"] or "",
+                "note": r["note"] or "",
+                "status": r["status"],
+                "position": int(r["position"] or 0),
+                "added": r["added"],
+                "updated": r["updated"],
+            })
+        return result
+
+    def pending_pick_count(self, user: str) -> int:
+        row = self._one("SELECT COUNT(*) AS n FROM pick_items WHERE user=? AND status='pending'", user)
+        return int(row["n"] if row else 0)
+
+    def known_users(self) -> list[str]:
+        rows = self._all(
+            "SELECT DISTINCT user FROM ("
+            "SELECT user FROM follows UNION "
+            "SELECT user FROM saved UNION "
+            "SELECT user FROM pick_lists UNION "
+            "SELECT user FROM visits UNION "
+            "SELECT user FROM topics UNION "
+            "SELECT user FROM drafts) ORDER BY user"
+        )
+        return [r["user"] for r in rows if r["user"]]

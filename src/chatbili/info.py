@@ -1,4 +1,4 @@
-"""Read public video details and list an uploader's latest videos."""
+"""Read public video details and paginate an uploader's video catalog."""
 
 from __future__ import annotations
 
@@ -40,8 +40,32 @@ class VideoInfo:
     parts: list[VideoPart] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class UploadPage:
+    videos: list[VideoInfo]
+    page: int
+    page_size: int
+    total: int
+
+
 def _https(url: str) -> str:
     return re.sub(r"^(http:)?//", "https://", url or "")
+
+
+def _parse_duration(value: object) -> int:
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    if text.isdigit():
+        return int(text)
+    total = 0
+    for part in text.split(":"):
+        if not part.isdigit():
+            return 0
+        total = total * 60 + int(part)
+    return total
 
 
 def fetch_video(target: VideoTarget) -> VideoInfo:
@@ -94,32 +118,111 @@ def parse_uploader(raw: str) -> int:
     raise ValueError("请输入 UP 主的 UID 或空间链接（space.bilibili.com/…）。")
 
 
-def list_uploads(uploader_id: int, limit: int = 12) -> list[str]:
-    """Return BV ids of an uploader's latest videos, newest first."""
+def fetch_upload_page(uploader_id: int, page: int = 1, page_size: int = 30) -> UploadPage:
+    """Fetch one page of an uploader's videos (full card metadata + total count) via WBI."""
     from yt_dlp import YoutubeDL
-    from yt_dlp.utils import YoutubeDLError
+    from yt_dlp.extractor.bilibili import BilibiliSpaceVideoIE
+    from yt_dlp.utils import ExtractorError, YoutubeDLError
 
-    options = {
-        "quiet": True,
-        "no_warnings": True,
-        "logtostderr": True,
-        "extract_flat": "in_playlist",
-        "playlistend": limit,
-        "socket_timeout": 20,
-    }
+    uid = str(int(uploader_id))
+    url = f"https://space.bilibili.com/{uid}/video"
+    options = {"quiet": True, "no_warnings": True, "logtostderr": True, "socket_timeout": 20}
     try:
         with YoutubeDL(options) as reader:
-            info = reader.extract_info(
-                f"https://space.bilibili.com/{int(uploader_id)}/video", download=False
+            ie = BilibiliSpaceVideoIE(reader)
+            spi = ie._download_json("https://api.bilibili.com/x/frontend/finger/spi", "spi", fatal=False) or {}
+            spi_data = spi.get("data") or {}
+            if spi_data.get("b_3"):
+                ie._set_cookie(".bilibili.com", "buvid3", spi_data["b_3"])
+            if spi_data.get("b_4"):
+                ie._set_cookie(".bilibili.com", "buvid4", spi_data["b_4"])
+            query = {
+                "keyword": "",
+                "mid": uid,
+                "order": "pubdate",
+                "order_avoided": "true",
+                "platform": "web",
+                "pn": max(1, int(page)),
+                "ps": max(1, min(50, int(page_size))),
+                "tid": 0,
+                "web_location": "333.1387",
+                "special_type": "",
+                "index": 0,
+                **ie._dm_params,
+            }
+            payload = ie._download_json(
+                "https://api.bilibili.com/x/space/wbi/arc/search",
+                uid,
+                query=ie._sign_wbi(query, uid),
+                headers={
+                    "Referer": url,
+                    "Origin": "https://space.bilibili.com",
+                    "Accept-Language": "en,zh-CN;q=0.9,zh;q=0.8",
+                },
             )
-            entries = list((info or {}).get("entries") or [])
-    except YoutubeDLError as exc:
-        if "412" in str(exc) or "352" in str(exc):
+    except (ExtractorError, YoutubeDLError) as exc:
+        text = str(exc)
+        if "412" in text or "352" in text or "-401" in text:
             raise BiliBlockedError("B 站暂时限制了读取，稍后会自动重试。") from exc
         raise BiliInfoError(f"读取 UP 主的视频列表失败：{exc}") from exc
-    return [e["id"] for e in entries if re.fullmatch(r"BV[0-9A-Za-z]{10}", e.get("id") or "")]
+
+    code = payload.get("code")
+    if code in (-401, -352, -412):
+        raise BiliBlockedError("B 站暂时限制了读取，稍后会自动重试。")
+    if code != 0 or not payload.get("data"):
+        raise BiliInfoError(f"读取 UP 主的视频列表失败：{payload.get('message') or f'错误码 {code}'}")
+
+    data = payload["data"]
+    page_meta = data.get("page") or {}
+    vlist = (data.get("list") or {}).get("vlist") or []
+    videos: list[VideoInfo] = []
+    for entry in vlist:
+        bvid = entry.get("bvid") or ""
+        if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid):
+            continue
+        title = str(entry.get("title") or bvid)
+        duration = _parse_duration(entry.get("length"))
+        videos.append(
+            VideoInfo(
+                bvid=bvid,
+                title=title,
+                cover=_https(entry.get("pic") or ""),
+                description=str(entry.get("description") or ""),
+                duration=duration,
+                published=int(entry.get("created") or 0),
+                owner_id=int(entry.get("mid") or uploader_id),
+                owner_name=str(entry.get("author") or ""),
+                parts=[VideoPart(1, title, duration)],
+            )
+        )
+    return UploadPage(
+        videos=videos,
+        page=int(page_meta.get("pn") or page),
+        page_size=int(page_meta.get("ps") or page_size),
+        total=int(page_meta.get("count") or len(videos)),
+    )
+
+
+def list_uploads(uploader_id: int, limit: int = 30) -> list[str]:
+    """Return BV ids of an uploader's latest videos, newest first."""
+    page_size = min(30, max(1, int(limit)))
+    collected: list[str] = []
+    page_num = 1
+    while len(collected) < limit:
+        result = fetch_upload_page(uploader_id, page=page_num, page_size=page_size)
+        if not result.videos:
+            break
+        for video in result.videos:
+            collected.append(video.bvid)
+            if len(collected) >= limit:
+                break
+        if page_num * result.page_size >= result.total:
+            break
+        page_num += 1
+    return collected
 
 
 __all__ = [
-    "BiliBlockedError", "BiliInfoError", "VideoInfo", "VideoPart", "fetch_video", "list_uploads", "parse_uploader",
+    "BiliBlockedError", "BiliInfoError", "UploadPage", "VideoInfo", "VideoPart",
+    "fetch_upload_page", "fetch_video", "list_uploads", "parse_uploader",
 ]

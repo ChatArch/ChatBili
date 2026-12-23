@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.0.3 - 2026-12-24
 
 ### Added
 
 - Added `chatbili download` and `chatbili.download.download_video()` to download Bilibili videos by BV id, av id, video URL, or b23.tv short link, with part selection, a resolution cap, audio-only mode, and danmaku export.
 - Added `chatbili serve` and the `web` extra: a private website for chosen videos, followed uploaders, topic filters, online playback, server caching, danmaku sync, draft previews, and a personal space with uploads and watch history.
+- Added Bilibili-style uploader tabs and grouped-by-uploader / mixed view switching on the homepage, paginated full-catalog uploader backfill with on-demand "load older videos" and detail hydration, moved own Bilibili account binding exclusively under My Space -> Settings, and added optional runtime theme asset serving from `$CHATBILI_HOME/theme/`.
+- Added the Leisure column (`#/leisure`) and `chatbili leisure` CLI (`lists`, `create`, `import`, `export`, `delete`) for temporary personal recommendation candidate lists, with copyable BV badges, batch import (BV ids, URLs, Markdown tables, or catalog JSON) + duration filtering, one-click pick (auto-saved) / dismiss screening, and JSON/text export.
 - Added `yt-dlp` and `imageio-ffmpeg` as runtime dependencies.
 
 ## 0.0.2 - 2026-08-21

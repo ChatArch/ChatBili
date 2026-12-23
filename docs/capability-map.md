@@ -27,7 +27,8 @@
 | 命令行基础入口 | 已实现 | 模板生成 Click group、`--version`、共享 CLI 树选项和基础测试。 |
 | ChatEnv 配置提供者 | 已实现 | 默认生成 `config.py` 和 `chatenv.configs` 入口点。 |
 | 视频下载 | 已验证 | `chatbili download` / `download_video()`；支持分 P、清晰度上限、仅音频和弹幕。不支持番剧和课程，不绕过登录或会员限制。 |
-| 网站 | 已实现 | `chatbili serve`；筛选、关注、在线播放、缓存、弹幕和预览稿。不登录 B 站，不向 B 站发布。 |
+| 网站 | 已实现 | `chatbili serve`；筛选、关注、休闲推荐候选清单、在线播放、缓存、弹幕和预览稿。不登录 B 站，不向 B 站发布。 |
+| 休闲清单管理 | 已验证 | `chatbili leisure` / `chatbili.web.leisure`；批量解析导入 BV 号/链接/Markdown/JSON、按时长筛选、导出与清理临时清单。 |
 
 ## 不在当前范围
 

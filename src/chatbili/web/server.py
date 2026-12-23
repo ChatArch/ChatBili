@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from chatbili import __version__
 from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
 from chatbili.info import BiliInfoError, fetch_video, parse_uploader
+from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
 from chatbili.web.store import Store
 from chatbili.web.worker import Worker
 
@@ -29,8 +30,19 @@ STATIC = resources.files("chatbili.web") / "static"
 Bvid = Annotated[str, PathParam(pattern=r"^BV[0-9A-Za-z]{10}$")]
 Page = Annotated[int, PathParam(ge=1)]
 DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
+PickListId = Annotated[str, PathParam(pattern=r"^[0-9A-Za-z_-]{4,48}$")]
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
 COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+THEME_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+}
+THEME_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_COVER = 10 * 1024**2
 
 
@@ -87,13 +99,55 @@ class DraftInput(BaseModel):
     tags: str = Field(default="", max_length=300)
 
 
+class PickListInput(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    subtitle: str = Field(default="", max_length=240)
+    kind: str = Field(default="leisure", max_length=32)
+    temporary: bool = True
+
+
+class PickItemInput(BaseModel):
+    target: str = Field(min_length=1, max_length=2000)
+    tag: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=240)
+
+
+class PickBatchInput(BaseModel):
+    raw: str = Field(default="", max_length=100_000)
+    items: list[PickItemInput] = Field(default_factory=list, max_length=200)
+    default_tag: str = Field(default="", max_length=40)
+    min_minutes: float | None = Field(default=None, ge=0, le=600)
+    max_minutes: float | None = Field(default=None, ge=0, le=600)
+
+
+class PickStatusInput(BaseModel):
+    status: Literal["pending", "picked", "dismissed"]
+    sync_saved: bool = True
+
+
 def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.home.mkdir(parents=True, exist_ok=True)
     store = Store(settings.home / "chatbili.sqlite3")
     worker = Worker(store, settings.home / "cache", settings.event_command)
     drafts_dir = settings.home / "drafts"
+    theme_dir = settings.home / "theme"
     quota = int(settings.quota_gb * 1024**3)
+
+    def theme_file(name: str) -> Path | None:
+        if not THEME_NAME.fullmatch(name):
+            return None
+        if Path(name).suffix.lower() not in THEME_TYPES:
+            return None
+        candidate = theme_dir / name
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(theme_dir.resolve(strict=True))
+        except (OSError, ValueError):
+            return None
+        return resolved
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -109,9 +163,12 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         from chatlogin.managed_web import create_managed_auth
         from chatlogin.ui import LoginUI
 
+        login_css = "/theme/login-theme.css" if theme_file("login-theme.css") else None
+        login_logo = "/theme/brand-emblem.webp" if theme_file("brand-emblem.webp") else None
         auth = create_managed_auth(
             instance=settings.login_instance, origin=settings.origin, home=settings.home / "accounts",
-            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal"),
+            ui=LoginUI(title="ChatBili", subtitle="看自己挑的视频。", style="minimal",
+                       stylesheet_url=login_css, logo_url=login_logo),
             allow_insecure_loopback=settings.origin.startswith(("http://127.0.0.1", "http://localhost")))
     app.include_router(auth.router)
 
@@ -148,13 +205,28 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
                 "resume": {"page": latest["page"], "position": latest["position"]} if latest else None})
         return result
 
+    def render_index() -> str:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        head_extras = []
+        if theme_file("favicon-32.png"):
+            head_extras.append('<link rel="icon" type="image/png" sizes="32x32" href="/theme/favicon-32.png">')
+        if theme_file("apple-touch-icon.png"):
+            head_extras.append('<link rel="apple-touch-icon" sizes="180x180" href="/theme/apple-touch-icon.png">')
+        if theme_file("site-theme.css"):
+            head_extras.append('<link rel="stylesheet" href="/theme/site-theme.css">')
+        if head_extras:
+            html = html.replace("</head>", "\n".join(head_extras) + "\n</head>", 1)
+        if theme_file("site-banner-light.webp") or theme_file("site-banner-dark.webp"):
+            html = html.replace("<body>", '<body>\n<div class="hero-banner" aria-hidden="true"></div>', 1)
+        return html
+
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
         try:
             await auth.current_user(request)
         except HTTPException:
             return RedirectResponse("/auth/?next=/", status_code=303)
-        return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(render_index())
 
     @app.get("/static/{name:path}")
     def static(name: str) -> Response:
@@ -165,13 +237,52 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         media = mimetypes.guess_type(name)[0] or "application/octet-stream"
         return Response(allowed[name].read_bytes(), media_type=media, headers={"Cache-Control": "no-cache"})
 
+    @app.get("/theme/{name}")
+    def theme_asset(name: str) -> Response:
+        path = theme_file(name)
+        if path is None:
+            raise HTTPException(404)
+        return Response(
+            path.read_bytes(),
+            media_type=THEME_TYPES[path.suffix.lower()],
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        path = theme_file("favicon.ico")
+        if path is None:
+            raise HTTPException(404)
+        return Response(
+            path.read_bytes(),
+            media_type=THEME_TYPES[".ico"],
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "version": __version__}
 
+    def uploader_view(f: dict, busy: set[int]) -> dict:
+        stored = int(f.get("stored_count") or 0)
+        total = f.get("total")
+        complete = bool(f.get("complete"))
+        has_more = (not complete) and (total is None or stored < total)
+        return {
+            "id": f["id"],
+            "name": f["name"],
+            "error": f["error"],
+            "refreshing": f["id"] in busy,
+            "stored": stored,
+            "total": total,
+            "complete": complete,
+            "has_more": has_more,
+        }
+
     @app.get("/api/home")
     def home(user: Reader) -> dict:
         follows = store.follows(user)
+        busy = worker.refreshing()
         hidden = [w for t in store.topics(user) if t["hide"] for w in t["words"]]
         feed = store.feed(user, mine=False)
         shown = [v for v in feed if not matches(v, hidden)]
@@ -183,11 +294,15 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             "continue": [c for c in cards(user, started) if not c["done"]][:8],
             "saved": cards(user, store.saved(user)),
             "following": cards(user, shown),
+            "uploaders": [uploader_view(f, busy) for f in follows if not f["mine"]],
+            "mine_accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
             "hidden_count": len(feed) - len(shown),
             "topics": store.topics(user),
             "mine": cards(user, store.feed(user, mine=True)),
+            "leisure_lists": store.pick_lists(user),
+            "leisure_pending": store.pending_pick_count(user),
             "refresh_error": next((f["error"] for f in follows if f["error"]), None),
-            "refreshing": bool(worker.refreshing() & {f["id"] for f in follows}),
+            "refreshing": bool(busy & {f["id"] for f in follows}),
         }
 
     @app.get("/api/me")
@@ -195,8 +310,7 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         follows, busy = store.follows(user), worker.refreshing()
         history = store.history(user)
         return {
-            "accounts": [{"id": f["id"], "name": f["name"], "error": f["error"], "refreshing": f["id"] in busy}
-                         for f in follows if f["mine"]],
+            "accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
             "following": sum(not f["mine"] for f in follows),
             "cached": sum(r["status"] == "ready" for r in store.caches(user)),
             "used": store.usage(user), "quota": quota,
@@ -223,11 +337,13 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
 
     @app.get("/api/videos/{bvid}")
     def video_detail(bvid: Bvid, user: Reader) -> dict:
-        if store.video(bvid) is None:
+        existing = store.video(bvid)
+        if existing is None or not existing.get("hydrated", True):
             try:
-                store.put_video(fetch_video(VideoTarget(bvid)))
+                store.put_video(fetch_video(VideoTarget(bvid)), hydrated=True)
             except BiliInfoError as exc:
-                raise HTTPException(502, str(exc)) from exc
+                if existing is None:
+                    raise HTTPException(502, str(exc)) from exc
         video = video_or_404(bvid)
         follow = next((f for f in store.follows(user) if f["id"] == video["owner_id"]), None)
         return {**video, "saved": store.is_saved(user, bvid), "followed": follow is not None,
@@ -302,11 +418,139 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         store.delete_topic(user, topic_id)
         return {"ok": True}
 
+    # leisure / personal recommendation candidate lists --------------------------
+    def pick_list_or_404(user: str, list_id: str) -> dict:
+        row = store.pick_list(user, list_id)
+        if row is None:
+            raise HTTPException(404, "没有这个候选清单")
+        return row
+
+    @app.get("/api/leisure")
+    def leisure_index(user: Reader) -> dict:
+        lists = store.pick_lists(user)
+        saved_ids = {v["bvid"] for v in store.saved(user)}
+        enriched = []
+        for entry in lists:
+            raw_items = store.pick_items(user, entry["id"])
+            item_cards = cards(user, [row["video"] for row in raw_items])
+            items = [
+                {
+                    **card,
+                    "tag": row["tag"],
+                    "note": row["note"],
+                    "status": row["status"],
+                    "position": row["position"],
+                    "saved": card["bvid"] in saved_ids,
+                }
+                for card, row in zip(item_cards, raw_items)
+            ]
+            enriched.append({**entry, "items": items})
+        return {"lists": enriched, "pending_total": store.pending_pick_count(user)}
+
+    @app.post("/api/leisure/lists")
+    def leisure_create_list(body: PickListInput, user: Writer) -> dict:
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(400, "请填写清单名称")
+        list_id = secrets.token_hex(8)
+        store.create_pick_list(
+            user, list_id, title,
+            subtitle=body.subtitle.strip(),
+            kind=body.kind.strip() or "leisure",
+            temporary=body.temporary,
+        )
+        return {"id": list_id}
+
+    @app.delete("/api/leisure/lists/{list_id}")
+    def leisure_delete_list(list_id: PickListId, user: Writer) -> dict:
+        if not store.delete_pick_list(user, list_id):
+            raise HTTPException(404, "没有这个候选清单")
+        return {"ok": True}
+
+    @app.post("/api/leisure/lists/{list_id}/items")
+    def leisure_add_item(list_id: PickListId, body: PickItemInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        try:
+            target = parse_target(body.target)
+        except ValueError as exc:
+            raise HTTPException(400, "没有认出视频，请粘贴 BV 号、av 号或视频链接。") from exc
+        bvid = target.video_id
+        existing = store.video(bvid) if bvid.startswith("BV") else None
+        if existing is None:
+            try:
+                info = fetch_video(target)
+            except (BiliInfoError, BiliDownloadError) as exc:
+                raise HTTPException(502, str(exc)) from exc
+            store.put_video(info)
+            bvid = info.bvid
+        store.add_pick_item(user, list_id, bvid, tag=body.tag.strip(), note=body.note.strip())
+        return {"bvid": bvid}
+
+    @app.post("/api/leisure/lists/{list_id}/items/batch")
+    def leisure_batch_items(list_id: PickListId, body: PickBatchInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        entries: list[BatchEntry] = []
+        if body.items:
+            entries.extend(
+                BatchEntry(
+                    target=item.target.strip(),
+                    tag=(item.tag or body.default_tag).strip()[:40],
+                    note=item.note.strip()[:240],
+                )
+                for item in body.items
+            )
+        if body.raw.strip():
+            entries.extend(parse_batch_entries(body.raw, default_tag=body.default_tag.strip()))
+        if not entries:
+            raise HTTPException(400, "没有识别到任何 BV 号或视频链接。")
+        if len(entries) > 200:
+            raise HTTPException(400, "单次批量导入最多支持 200 条视频。")
+        min_sec = int(body.min_minutes * 60) if body.min_minutes is not None else None
+        max_sec = int(body.max_minutes * 60) if body.max_minutes is not None else None
+        result = import_batch(
+            store, user, list_id, entries,
+            fetcher=fetch_video, min_duration=min_sec, max_duration=max_sec, pause=0.2,
+        )
+        return result.to_dict()
+
+    @app.get("/api/leisure/lists/{list_id}/export")
+    def leisure_export_list(
+        list_id: PickListId,
+        user: Reader,
+        status: Literal["all", "pending", "picked", "dismissed"] = "all",
+    ) -> dict:
+        pick_list_or_404(user, list_id)
+        return export_list(store, user, list_id, status=status)
+
+    @app.put("/api/leisure/lists/{list_id}/items/{bvid}")
+    def leisure_set_status(list_id: PickListId, bvid: Bvid, body: PickStatusInput, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        prev = store.set_pick_status(user, list_id, bvid, body.status)
+        if prev is None:
+            raise HTTPException(404, "清单里没有这个视频")
+        if body.sync_saved:
+            if body.status == "picked":
+                store.save(user, bvid)
+            elif prev == "picked" and body.status in ("pending", "dismissed"):
+                store.unsave(user, bvid)
+        return {"ok": True, "status": body.status, "saved": store.is_saved(user, bvid)}
+
+    @app.delete("/api/leisure/lists/{list_id}/items/{bvid}")
+    def leisure_remove_item(list_id: PickListId, bvid: Bvid, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        store.remove_pick_item(user, list_id, bvid)
+        return {"ok": True}
+
+    @app.delete("/api/leisure/lists/{list_id}/dismissed")
+    def leisure_clear_dismissed(list_id: PickListId, user: Writer) -> dict:
+        pick_list_or_404(user, list_id)
+        return {"removed": store.clear_dismissed_picks(user, list_id)}
+
     # following ------------------------------------------------------------------
     @app.get("/api/follows")
     def follows(user: Reader) -> list[dict]:
         busy = worker.refreshing()
-        return [{**f, "refreshing": f["id"] in busy} for f in store.follows(user)]
+        return [{**f, **uploader_view(f, busy)} for f in store.follows(user)]
 
     @app.post("/api/follows")
     def add_follow(body: FollowInput, user: Writer) -> dict:
@@ -317,6 +561,13 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
         store.follow(user, uploader, body.mine)
         worker.refresh([uploader])
         return {"id": uploader}
+
+    @app.post("/api/follows/{uploader}/more")
+    def load_more_follow(uploader: int, user: Writer) -> dict:
+        if not any(f["id"] == uploader for f in store.follows(user)):
+            raise HTTPException(404, "没有关注这位 UP 主")
+        worker.load_more(uploader)
+        return {"ok": True}
 
     @app.delete("/api/follows/{uploader}")
     def remove_follow(uploader: int, user: Writer) -> dict:

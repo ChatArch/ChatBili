@@ -13,6 +13,12 @@ chatbili
 ├── --tree                     # Print the registered CLI tree with parameter signatures
 ├── --tree-brief               # Keep command nodes and descriptions, but omit signatures
 ├── download [TARGET]          # Download a video by BV id, av id, or link
+├── leisure                    # Manage personal leisure recommendation candidate lists
+│   ├── create <TITLE>         # Create or update a leisure candidate list
+│   ├── delete <LIST-ID>       # Delete a leisure candidate list (keeps saved videos)
+│   ├── export <LIST-ID>       # Export BV ids and screening statuses
+│   ├── import <LIST-ID>       # Batch-import BV ids, URLs, Markdown tables, or catalog JSON
+│   └── lists                  # List leisure recommendation candidate lists
 └── serve                      # Run the website (needs the web extra)
 ```
 
@@ -51,6 +57,7 @@ chatbili serve
 ```
 
 - **Home**: continue watching, followed uploaders, chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
+- **Leisure column**: temporary personal recommendation candidate lists with batch BV import/export and pick/dismiss screening.
 - **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
 - **My space**: your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore. Bind your own Bilibili accounts by UID in its settings.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
