@@ -42,6 +42,19 @@ python -m pytest -q
 python -m build
 ```
 
+## Download Videos
+
+```bash
+chatbili download BV17x411w7KC              # All parts, into the current directory
+chatbili download BV17x411w7KC -p 2 -q 720  # Part 2 only, 720p at most
+chatbili download BV17x411w7KC --audio-only # Audio only
+chatbili download BV17x411w7KC --danmaku    # Also save danmaku XML
+```
+
+An av id, a video URL (`?p=N` selects that part), or a b23.tv short link also works; `-o` sets the output directory. File paths go to stdout and progress goes to stderr.
+
+Bilibili offers only lower resolutions without a login. Use `--cookies-from-browser chrome` to read the login of a local browser; ChatBili neither stores nor prints cookies. Download only content you are entitled to use.
+
 ## CLI Contract
 
 This template depends on `chatstyle>=0.2.0,<0.3.0` and `chatenv>=0.2.10,<0.3.0`. New commands should prefer:

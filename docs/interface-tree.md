@@ -8,12 +8,21 @@
 from chatbili import __version__
 ```
 
-## 待补接口
+## 视频下载
+
+```python
+from chatbili.download import download_video
+
+for video in download_video("BV17x411w7KC", "videos", page=1, quality=720):
+    print(video.title, video.path)
+```
 
 ```text
-chatbili
-├── cli.py          # Click 入口，只做参数解析和输出
-└── <service>.py    # 放包的核心可调用能力
+chatbili.download
+├── download_video(target, output_dir=".", *, page, quality, audio_only, danmaku, cookies_from_browser) -> list[DownloadedVideo]
+├── parse_target(raw) -> VideoTarget      # 输入不是 B 站视频时抛 ValueError
+├── DownloadedVideo                       # video_id、title、path、height、danmaku_path
+└── BiliDownloadError                     # 解析短链或下载失败
 ```
 
 ## 更新清单
