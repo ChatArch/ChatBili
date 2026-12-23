@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.6 - 2026-12-24
+
+### Fixed
+
+- Scaled cached player danmaku font size dynamically by player height (e.g. ~13px on mobile portrait instead of fixed 25px), constrained danmaku to the upper half of the viewport with lower opacity, synced danmaku speed with playback rate, and added a persistent danmaku on/off toggle (in both online Bilibili embed and cached Artplayer, including an in-player fullscreen toolbar toggle) plus `小 / 中 / 大` size presets.
+
 ## 0.0.5 - 2026-12-24
 
 ### Changed
