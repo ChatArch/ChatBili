@@ -557,10 +557,71 @@ function showAccount() {
 const initial = () => (me.display_name || '我').trim().slice(0, 1).toUpperCase();
 
 // ---------- watch ----------
-function localPlayer(box, options, danmaku) {
+const DANMU_SCALE = { s: [0.024, 12, 16], m: [0.032, 13, 20], l: [0.04, 15, 24] };
+const loadDanmuPrefs = () => {
+  try {
+    const on = localStorage.getItem('chatbili.danmakuOn') !== '0';
+    const raw = localStorage.getItem('chatbili.danmakuSize');
+    const size = raw && raw in DANMU_SCALE ? raw : 'm';
+    return { on, size };
+  } catch { return { on: true, size: 'm' }; }
+};
+const saveDanmuPrefs = prefs => {
+  try {
+    localStorage.setItem('chatbili.danmakuOn', prefs.on ? '1' : '0');
+    localStorage.setItem('chatbili.danmakuSize', prefs.size);
+  } catch { /* ignore */ }
+};
+const danmuFontSize = (height, size) => {
+  const [ratio, minPx, maxPx] = DANMU_SCALE[size] || DANMU_SCALE.m;
+  return Math.max(minPx, Math.min(maxPx, Math.round((height || 360) * ratio)));
+};
+function localPlayer(box, options, danmaku, danmuPrefs, onToggleDanmu) {
   const holder = el('div'); box.replaceChildren(holder);
-  const plugins = danmaku && window.artplayerPluginDanmuku ? [window.artplayerPluginDanmuku({ danmuku: danmaku, emitter: false, speed: 7, opacity: 0.85 })] : [];
-  const art = new window.Artplayer({ container: holder, lang: 'zh-cn', setting: true, playbackRate: true, fullscreen: true, fullscreenWeb: true, pip: true, hotkey: true, theme: '#00aeec', plugins, ...options });
+  const prefs = danmuPrefs || loadDanmuPrefs();
+  const hasDanmu = !!(danmaku && window.artplayerPluginDanmuku);
+  const plugins = hasDanmu ? [window.artplayerPluginDanmuku({
+    danmuku, emitter: false, speed: 7, opacity: 0.72,
+    margin: [8, '50%'], synchronousPlayback: true, antiOverlap: true,
+    fontSize: danmuFontSize(box.clientHeight, prefs.size),
+    visible: prefs.on,
+  })] : [];
+  const controls = hasDanmu ? [{
+    name: 'danmu-toggle',
+    position: 'right',
+    index: 15,
+    html: `<span class="art-danmu-btn${prefs.on ? ' is-on' : ''}">${prefs.on ? '弹幕' : '弹幕关'}</span>`,
+    tooltip: '开关弹幕',
+    click() {
+      if (onToggleDanmu) onToggleDanmu();
+    },
+  }] : [];
+  const art = new window.Artplayer({ container: holder, lang: 'zh-cn', setting: true, playbackRate: true, fullscreen: true, fullscreenWeb: true, pip: true, hotkey: true, theme: '#00aeec', plugins, controls, ...options });
+  if (hasDanmu) {
+    const syncSize = () => {
+      const plugin = art.plugins && art.plugins.artplayerPluginDanmuku;
+      if (!plugin) return;
+      const h = (art.template && art.template.$player && art.template.$player.clientHeight) || box.clientHeight;
+      const nextPx = danmuFontSize(h, prefs.size);
+      if (plugin.option.fontSize !== nextPx) plugin.config({ fontSize: nextPx });
+    };
+    art.on('ready', syncSize);
+    art.on('resize', syncSize);
+    art.on('fullscreen', () => setTimeout(syncSize, 80));
+    art.on('fullscreenWeb', () => setTimeout(syncSize, 80));
+    art._syncDanmu = () => {
+      const plugin = art.plugins && art.plugins.artplayerPluginDanmuku;
+      if (plugin) {
+        const h = (art.template && art.template.$player && art.template.$player.clientHeight) || box.clientHeight;
+        plugin.config({ visible: prefs.on, fontSize: danmuFontSize(h, prefs.size) });
+      }
+      const btn = holder.querySelector('.art-danmu-btn');
+      if (btn) {
+        btn.textContent = prefs.on ? '弹幕' : '弹幕关';
+        btn.classList.toggle('is-on', prefs.on);
+      }
+    };
+  }
   cleanup.push(() => art.destroy(true));
   return art;
 }
@@ -575,19 +636,36 @@ async function watchPage(id, bvid, pageText) {
   const cacheOf = () => video.caches.find(c => c.page === page);
   const progress = () => video.progress.find(p => p.page === page);
   const saveProgress = (position, finished) => api(`/api/videos/${bvid}/${page}/progress`, 'PUT', { position, done: finished });
-  let mode = '';
+  const danmuPrefs = loadDanmuPrefs();
+  let mode = '', activeArt = null;
 
   const online = () => {
     mode = 'online';
-    const query = new URLSearchParams({ bvid, p: page, autoplay: 0 });
+    activeArt = null;
+    const query = new URLSearchParams({ bvid, p: page, autoplay: 0, danmaku: danmuPrefs.on ? 1 : 0 });
     box.replaceChildren(el('iframe', { src: `https://player.bilibili.com/player.html?${query}`, title: video.title, allow: 'fullscreen; autoplay; encrypted-media', allowfullscreen: true }));
+  };
+  const toggleDanmu = () => {
+    danmuPrefs.on = !danmuPrefs.on;
+    saveDanmuPrefs(danmuPrefs);
+    if (mode === 'local' && activeArt && activeArt._syncDanmu) activeArt._syncDanmu();
+    else if (mode === 'online') online();
+    draw();
+  };
+  const setDanmuSize = size => {
+    if (danmuPrefs.size === size) return;
+    danmuPrefs.size = size;
+    saveDanmuPrefs(danmuPrefs);
+    if (mode === 'local' && activeArt && activeArt._syncDanmu) activeArt._syncDanmu();
+    draw();
   };
   const local = cache => {
     mode = 'local';
     const start = progress();
     let sent = 0;
     const base = `/media/${bvid}/${page}`;
-    const art = localPlayer(box, { url: `${base}/video`, type: 'mp4', poster: video.cover }, cache.has_danmaku ? `${base}/danmaku.xml` : null);
+    const art = localPlayer(box, { url: `${base}/video`, type: 'mp4', poster: video.cover }, cache.has_danmaku ? `${base}/danmaku.xml` : null, danmuPrefs, toggleDanmu);
+    activeArt = art;
     art.once('video:loadedmetadata', () => { if (start && !start.done && start.position < art.duration - 5) art.currentTime = start.position; });
     const store = finished => { if (art.currentTime > 1) { sent = art.currentTime; saveProgress(art.currentTime, finished || !!(progress() || {}).done).catch(() => {}); } };
     art.on('video:timeupdate', () => { if (Math.abs(art.currentTime - sent) > 10) store(false); });
@@ -604,22 +682,31 @@ async function watchPage(id, bvid, pageText) {
       if (mode === 'local') { cleanup.forEach(run => run()); cleanup = []; online(); }
       await reload();
     }, 'plain danger');
+    const canToggleDanmu = mode === 'online' || (mode === 'local' && cache && cache.has_danmaku);
+    const danmuControls = canToggleDanmu ? [
+      el('button', { type: 'button', 'aria-pressed': String(danmuPrefs.on), class: danmuPrefs.on ? 'danmu-on' : '', onclick: toggleDanmu }, danmuPrefs.on ? '弹幕 开' : '弹幕 关'),
+      mode === 'local' && danmuPrefs.on && el('div', { class: 'seg', role: 'group', 'aria-label': '弹幕字号' },
+        [['s', '小'], ['m', '中'], ['l', '大']].map(([k, lbl]) => el('button', {
+          type: 'button', 'aria-pressed': String(danmuPrefs.size === k), onclick: () => setDanmuSize(k),
+        }, lbl))),
+    ] : [];
     let state;
-    if (!cache) state = [action('缓存到服务器', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }, 'primary'), el('span', { class: 'muted' }, '缓存后可以续播和下载，弹幕也会存下来')];
+    if (!cache) state = [action('缓存', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }, 'primary'), ...danmuControls];
     else if (cache.status === 'ready') state = [
-      mode === 'online' && action('播放缓存', async () => { local(cache); draw(); }, 'primary'),
-      mode === 'local' && action('改为在线播放', async () => { cleanup.forEach(run => run()); cleanup = []; online(); draw(); }),
+      mode === 'online' && action('播缓存', async () => { local(cache); draw(); }, 'primary'),
+      mode === 'local' && action('在线播', async () => { cleanup.forEach(run => run()); cleanup = []; online(); draw(); }),
+      ...danmuControls,
       el('a', { class: 'button', href: `/media/${bvid}/${page}/video?download=true` }, '下载'),
       action('同步弹幕', async () => { const result = await api(`/api/cache/${bvid}/${page}/danmaku`, 'POST'); toast(`已同步 ${result.count} 条弹幕`); await reload(); if (mode === 'local') { cleanup.forEach(run => run()); cleanup = []; local(cacheOf()); } }),
-      el('span', { class: 'muted' }, [cache.height && `${cache.height}P`, bytes(cache.size)].filter(Boolean).join(' · ')), remove('删除缓存')];
-    else if (cache.status === 'failed') state = [action('重试缓存', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }), remove('移除'), el('span', { class: 'error' }, `缓存失败：${cache.error || '未知原因'}`)];
-    else state = [el('span', {}, cache.status === 'queued' ? '缓存排队中' : `正在缓存，已下载 ${bytes(cache.size)}`), remove('取消')];
+      el('span', { class: 'muted' }, [cache.height && `${cache.height}P`, bytes(cache.size)].filter(Boolean).join(' · ')), remove('删缓存')];
+    else if (cache.status === 'failed') state = [action('重试缓存', async () => { await api(`/api/cache/${bvid}/${page}`, 'POST'); await reload(); watchCache(); }), remove('移除'), ...danmuControls, el('span', { class: 'error' }, `缓存失败：${cache.error || '未知原因'}`)];
+    else state = [el('span', {}, cache.status === 'queued' ? '缓存排队中' : `缓存中 ${bytes(cache.size)}`), remove('取消'), ...danmuControls];
     controls.replaceChildren(el('div', { class: 'row' }, ...state.filter(Boolean)));
     done.replaceChildren(el('div', { class: 'row' },
-      action(finished ? '标为未看完' : '标为看完', async () => { await saveProgress(finished ? 0 : part.duration, !finished); await reload(); }),
-      action(video.saved ? '移出我挑的视频' : '加入我挑的视频', async () => { await api(`/api/videos/${bvid}/saved`, video.saved ? 'DELETE' : 'PUT'); await reload(); }),
-      !video.followed && action('关注这位 UP 主', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
-      el('a', { class: 'button', href: `https://www.bilibili.com/video/${bvid}?p=${page}`, target: '_blank', rel: 'noopener noreferrer' }, '在 B 站打开')));
+      action(finished ? '未看完' : '已看完', async () => { await saveProgress(finished ? 0 : part.duration, !finished); await reload(); }),
+      action(video.saved ? '移出想看' : '加入想看', async () => { await api(`/api/videos/${bvid}/saved`, video.saved ? 'DELETE' : 'PUT'); await reload(); }),
+      !video.followed && action('关注 UP', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
+      el('a', { class: 'button', href: `https://www.bilibili.com/video/${bvid}?p=${page}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')));
   }
   let polling = false;
   function watchCache() {
