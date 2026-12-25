@@ -500,4 +500,29 @@ def test_static_player_assets_fix_ios_iframe_and_danmaku_binding(app):
     assert "danmakuClosed:" in js
     # Cached Artplayer danmaku plugin expects option key `danmuku` bound to `danmaku`.
     assert "danmuku: danmaku," in js
+    assert "episodeId: epId" in js
     assert ".player iframe{position:absolute;inset:0;" in css
+
+
+def test_bangumi_video_can_be_added_viewed_and_cached(app, monkeypatch):
+    ep_info = VideoInfo(
+        bvid="ep32374",
+        title="《罗小黑战记》第1话 喵",
+        cover="https://i0.hdslb.com/ep32374.jpg",
+        description="罗小黑战记",
+        duration=304,
+        published=1398392760,
+        owner_id=5632230,
+        owner_name="罗小黑战记",
+        parts=[VideoPart(1, "第1话 喵", 304, ep_id=32374)],
+    )
+    monkeypatch.setattr(server, "fetch_video", lambda target: ep_info)
+    a = client(app, "a")
+    added = a.post("/api/videos", json={"target": "https://www.bilibili.com/bangumi/play/ep32374"})
+    assert added.status_code == 200
+    assert added.json() == {"bvid": "ep32374", "page": 1}
+
+    detail = a.get("/api/videos/ep32374").json()
+    assert detail["title"] == "《罗小黑战记》第1话 喵"
+    assert detail["parts"][0]["ep_id"] == 32374
+    assert a.post("/api/cache/ep32374/1").status_code == 200

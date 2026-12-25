@@ -42,18 +42,20 @@ python -m pytest -q
 python -m build
 ```
 
-## 下载视频
+## 下载视频与番剧
 
 ```bash
-chatbili download BV17x411w7KC              # 下载全部分 P 到当前目录
-chatbili download BV17x411w7KC -p 2 -q 720  # 只下第 2 P，最高 720p
-chatbili download BV17x411w7KC --audio-only # 只下音频
-chatbili download BV17x411w7KC --danmaku    # 同时保存弹幕 XML
+chatbili download BV17x411w7KC                                # 下载全部分 P 到当前目录
+chatbili download BV17x411w7KC -p 2 -q 720                    # 只下第 2 P，最高 720p
+chatbili download https://www.bilibili.com/bangumi/play/ep32374 --danmaku  # 下载单集番剧与弹幕
+chatbili download ss1733 -p 1 -q 1080                         # 按季度 ss/md 下载指定集数
+chatbili download BV17x411w7KC --audio-only                   # 只下音频
+chatbili download BV17x411w7KC --threads 8 --engine native    # 原生多线程分片下载（默认，可用 --engine yt-dlp 回退）
 ```
 
-也可以传 av 号、视频链接（`?p=N` 会选中该分 P）或 b23.tv 短链；`-o` 指定输出目录。文件路径输出到 stdout，进度输出到 stderr。
+支持 BV/av 号、番剧 ep/ss/md 号、视频/番剧链接（`?p=N` 选中分 P）或 `b23.tv` / `bili2233.cn` 短链；`-o` 指定输出目录。默认使用内置原生多线程 Range 分片下载引擎（自动过滤 P2P/MCDN 节点、Range 探测与无损 FFmpeg 混流），文件路径输出到 stdout，进度与提示输出到 stderr。
 
-未登录时 B 站只提供较低的清晰度。需要更高清晰度时，用 `--cookies-from-browser chrome` 读取本机浏览器的登录态；ChatBili 不保存也不输出 cookie。请只下载你有权使用的内容。
+需要更高清晰度或大会员番剧时，可用 `--cookies-from-browser chrome` 读取本机浏览器登录态，或用 `--cookies cookies.txt` 传入 Netscape 格式 Cookie 文件；ChatBili 不保存也不输出 cookie。请只下载你有权使用的内容。
 
 ## 网站
 

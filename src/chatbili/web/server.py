@@ -27,7 +27,7 @@ from chatbili.web.store import Store
 from chatbili.web.worker import Worker
 
 STATIC = resources.files("chatbili.web") / "static"
-Bvid = Annotated[str, PathParam(pattern=r"^BV[0-9A-Za-z]{10}$")]
+Bvid = Annotated[str, PathParam(pattern=r"^(?:BV[0-9A-Za-z]{10}|(?:ep|ss)[0-9]+)$")]
 Page = Annotated[int, PathParam(ge=1)]
 DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
 PickListId = Annotated[str, PathParam(pattern=r"^[0-9A-Za-z_-]{4,48}$")]
@@ -409,7 +409,7 @@ def _build_site_app(
             target = parse_target(body.target)
             info = fetch_video(target)
         except ValueError as exc:
-            raise HTTPException(400, "没有认出视频，请粘贴 BV 号、av 号或视频链接。") from exc
+            raise HTTPException(400, "没有认出视频或番剧，请粘贴 BV/av/ep/ss/md 号或链接。") from exc
         except (BiliInfoError, BiliDownloadError) as exc:
             raise HTTPException(502, str(exc)) from exc
         store.put_video(info)
@@ -554,9 +554,9 @@ def _build_site_app(
         try:
             target = parse_target(body.target)
         except ValueError as exc:
-            raise HTTPException(400, "没有认出视频，请粘贴 BV 号、av 号或视频链接。") from exc
+            raise HTTPException(400, "没有认出视频或番剧，请粘贴 BV/av/ep/ss/md 号或链接。") from exc
         bvid = target.video_id
-        existing = store.video(bvid) if bvid.startswith("BV") else None
+        existing = store.video(bvid) if bvid.startswith(("BV", "ep", "ss")) else None
         if existing is None:
             try:
                 info = fetch_video(target)

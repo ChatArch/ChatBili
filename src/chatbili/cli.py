@@ -15,7 +15,7 @@ from chatbili import __version__
 
 DOWNLOAD_SCHEMA = CommandSchema(
     name="download",
-    fields=(CommandField("target", prompt="BV id or video link", required=True),),
+    fields=(CommandField("target", prompt="BV/av/ep/ss/md id or video/bangumi link", required=True),),
 )
 
 
@@ -54,11 +54,30 @@ def main() -> None:
     metavar="BROWSER",
     help="Use the Bilibili login of a local browser, such as chrome.",
 )
+@click.option(
+    "--cookies",
+    type=click.Path(dir_okay=False),
+    help="Path to a Netscape cookies.txt file for Bilibili login/VIP tiers.",
+)
+@click.option(
+    "--threads",
+    type=click.IntRange(min=1, max=32),
+    default=6,
+    show_default=True,
+    help="Parallel HTTP chunk connections for the native downloader.",
+)
+@click.option(
+    "--engine",
+    type=click.Choice(["native", "yt-dlp"]),
+    default="native",
+    show_default=True,
+    help="Download backend (native Bili23-style engine or yt-dlp).",
+)
 @add_interactive_option
 def download(
-    target, output_dir, page, quality, audio_only, danmaku, cookies_from_browser, interactive
+    target, output_dir, page, quality, audio_only, danmaku, cookies_from_browser, cookies, threads, engine, interactive
 ):
-    """Download a Bilibili video by BV id, av id, or link."""
+    """Download a Bilibili video or bangumi by BV/av/ep/ss/md id or link."""
     inputs = resolve_command_inputs(
         schema=DOWNLOAD_SCHEMA,
         provided={"target": target},
@@ -76,6 +95,9 @@ def download(
             audio_only=audio_only,
             danmaku=danmaku,
             cookies_from_browser=cookies_from_browser,
+            cookies=cookies,
+            threads=threads,
+            engine=engine,
         )
     except (BiliDownloadError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc

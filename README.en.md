@@ -42,18 +42,20 @@ python -m pytest -q
 python -m build
 ```
 
-## Download Videos
+## Download Videos & Bangumi
 
 ```bash
-chatbili download BV17x411w7KC              # All parts, into the current directory
-chatbili download BV17x411w7KC -p 2 -q 720  # Part 2 only, 720p at most
-chatbili download BV17x411w7KC --audio-only # Audio only
-chatbili download BV17x411w7KC --danmaku    # Also save danmaku XML
+chatbili download BV17x411w7KC                                # All parts, into the current directory
+chatbili download BV17x411w7KC -p 2 -q 720                    # Part 2 only, 720p at most
+chatbili download https://www.bilibili.com/bangumi/play/ep32374 --danmaku  # Single bangumi episode + danmaku
+chatbili download ss1733 -p 1 -q 1080                         # Episode 1 of a bangumi season (ss/md)
+chatbili download BV17x411w7KC --audio-only                   # Audio only
+chatbili download BV17x411w7KC --threads 8 --engine native    # Native multi-threaded engine (default; --engine yt-dlp fallback)
 ```
 
-An av id, a video URL (`?p=N` selects that part), or a b23.tv short link also works; `-o` sets the output directory. File paths go to stdout and progress goes to stderr.
+BV/av ids, bangumi `ep`/`ss`/`md` ids, video/bangumi URLs (`?p=N` selects that part), and `b23.tv` / `bili2233.cn` short links all work; `-o` sets the output directory. By default ChatBili uses its built-in native multi-threaded ranged HTTP engine (filtering P2P/MCDN hosts, 1-byte Range probing, and lossless FFmpeg muxing). File paths go to stdout and progress goes to stderr.
 
-Bilibili offers only lower resolutions without a login. Use `--cookies-from-browser chrome` to read the login of a local browser; ChatBili neither stores nor prints cookies. Download only content you are entitled to use.
+For higher resolutions or VIP bangumi episodes, pass `--cookies-from-browser chrome` or `--cookies cookies.txt`; ChatBili neither stores nor prints cookies. Download only content you are entitled to use.
 
 ## Website
 

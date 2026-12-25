@@ -19,11 +19,18 @@ for video in download_video("BV17x411w7KC", "videos", page=1, quality=720):
 
 ```text
 chatbili.download
-├── download_video(target, output_dir=".", *, page, quality, audio_only, danmaku, cookies_from_browser) -> list[DownloadedVideo]
+├── download_video(target, output_dir=".", *, page, quality, audio_only, danmaku, cookies_from_browser, cookies, threads, engine, on_progress) -> list[DownloadedVideo]
 ├── download_danmaku(target, page, output_dir) -> Path | None
-├── parse_target(raw) -> VideoTarget      # 输入不是 B 站视频时抛 ValueError
+├── parse_target(raw) -> VideoTarget      # 支持 BV/av/ep/ss/md 与短链，无效输入抛 ValueError
 ├── DownloadedVideo                       # video_id、title、path、height、danmaku_path
 └── BiliDownloadError                     # 解析短链或下载失败
+
+chatbili.native
+├── BiliSession                           # Cookie、buvid3/b_nut、WBI 签名与 Range CDN 探测
+├── resolve_episodes(session, video_id, page=None) -> list[ResolvedEpisode]
+├── download_stream(session, urls, dest, *, referer, threads, on_bytes) -> int
+├── download_episode_native(session, ep, output_dir, *, quality, audio_only, danmaku, threads, ffmpeg, on_progress)
+└── download_danmaku_xml(session, cid, output_path) -> Path | None
 ```
 
 ## 休闲推荐候选清单管理

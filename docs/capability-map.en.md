@@ -26,7 +26,7 @@ Use this page to check which first-class capabilities `ChatBili` currently owns,
 | --- | --- | --- |
 | CLI base entry | Implemented | The template generates a Click group, `--version`, shared CLI tree options, and base tests. |
 | ChatEnv provider | Implemented | The template generates `config.py` and a `chatenv.configs` entry point. |
-| Video download | Verified | `chatbili download` / `download_video()` with part selection, a resolution cap, audio-only mode, and danmaku. Bangumi and courses are unsupported; login and membership limits are not bypassed. |
+| Video & bangumi download | Verified | `chatbili download` / `download_video()` / `chatbili.native`: default native multi-threaded ranged engine supporting UGC (BV/av) and Bangumi (ep/ss/md), part/episode selection, resolution cap, audio-only, danmaku XML, and cookies (`--engine yt-dlp` fallback). Courses are unsupported; login and membership limits are not bypassed. |
 | Website | Implemented | `chatbili serve`: filtering, following, leisure candidate lists, online playback, caching, danmaku, and drafts. It does not sign in to Bilibili or publish there. |
 | Leisure list management | Verified | `chatbili leisure` / `chatbili.web.leisure`: batch BV/URL/Markdown/JSON import with duration filtering, export, and temporary list cleanup. |
 

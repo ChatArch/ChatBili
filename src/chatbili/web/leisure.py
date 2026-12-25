@@ -17,10 +17,10 @@ from chatbili.web.store import Store
 
 _BVID_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 _TARGET_RE = re.compile(
-    r"(?:https?://(?:www\.|m\.)?bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av[0-9]+)\S*"
-    r"|https?://b23\.tv/[0-9A-Za-z]+"
+    r"(?:https?://(?:www\.|m\.)?bilibili\.com/(?:video/(?:BV[0-9A-Za-z]{10}|av[0-9]+)|bangumi/(?:play|media)/(?:ep|ss|md)[0-9]+)\S*"
+    r"|https?://(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+"
     r"|\bBV[0-9A-Za-z]{10}\b"
-    r"|\bav[0-9]+\b)",
+    r"|\b(?:av|ep|ss|md)[0-9]+\b)",
     re.IGNORECASE,
 )
 

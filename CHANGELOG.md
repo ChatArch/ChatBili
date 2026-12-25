@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.8 - 2026-12-26
+
+### Added
+
+- Built a clean-room MIT-licensed native Bilibili download engine (`chatbili.native`, inspired by Bili23-Downloader's architecture) with WBI-signed UGC playurl, PGC bangumi playurl, P2P/MCDN CDN filtering, 1-byte `Range` GET probing, multi-threaded ranged HTTP chunk downloads (`--threads`, default 6) with CDN failover, lossless atomic FFmpeg remuxing, and direct danmaku XML download (`comment.bilibili.com/{cid}.xml`).
+- Added full Bangumi / PGC support (`ep`, `ss`, `md` bare ids, `/bangumi/play/...`, `/bangumi/media/...`, and `b23.tv` / `bili2233.cn` short links) across `chatbili download` (`--cookies`, `--threads`, `--engine native|yt-dlp`), `chatbili.info.fetch_video()`, and the ChatBili website (adding, `episodeId` online playback, and server-side caching).
+- Added anonymous 1080P stream upgrade for free full bangumi episodes and UGC videos via WBI `try_look=1` + session bootstrap with duration verification.
+
 ## 0.0.7 - 2026-12-24
 
 ### Fixed
