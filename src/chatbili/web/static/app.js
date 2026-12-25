@@ -639,14 +639,18 @@ async function watchPage(id, bvid, pageText) {
   const danmuPrefs = loadDanmuPrefs();
   let mode = '', activeArt = null;
 
+  const epId = part.ep_id || (/^ep(\d+)$/.test(bvid) ? Number(bvid.slice(2)) : null);
+  const biliUrl = epId
+    ? `https://www.bilibili.com/bangumi/play/ep${epId}`
+    : (/^ss\d+$/.test(bvid) ? `https://www.bilibili.com/bangumi/play/${bvid}` : `https://www.bilibili.com/video/${bvid}?p=${page}`);
+
   const online = () => {
     mode = 'online';
     activeArt = null;
-    const query = new URLSearchParams({
-      bvid, p: page, autoplay: 0,
-      danmaku: danmuPrefs.on ? 1 : 0,
-      danmakuClosed: danmuPrefs.on ? 'false' : 'true',
-    });
+    const params = epId
+      ? { episodeId: epId, autoplay: 0, danmaku: danmuPrefs.on ? 1 : 0, danmakuClosed: danmuPrefs.on ? 'false' : 'true' }
+      : { bvid, p: page, autoplay: 0, danmaku: danmuPrefs.on ? 1 : 0, danmakuClosed: danmuPrefs.on ? 'false' : 'true' };
+    const query = new URLSearchParams(params);
     box.replaceChildren(el('iframe', {
       src: `https://player.bilibili.com/player.html?${query}`,
       title: video.title,
@@ -715,8 +719,8 @@ async function watchPage(id, bvid, pageText) {
     done.replaceChildren(el('div', { class: 'row' },
       action(finished ? '未看完' : '已看完', async () => { await saveProgress(finished ? 0 : part.duration, !finished); await reload(); }),
       action(video.saved ? '移出想看' : '加入想看', async () => { await api(`/api/videos/${bvid}/saved`, video.saved ? 'DELETE' : 'PUT'); await reload(); }),
-      !video.followed && action('关注 UP', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
-      el('a', { class: 'button', href: `https://www.bilibili.com/video/${bvid}?p=${page}`, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')));
+      !video.followed && video.owner_id > 0 && action('关注 UP', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
+      el('a', { class: 'button', href: biliUrl, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')));
   }
   let polling = false;
   function watchCache() {
@@ -727,7 +731,7 @@ async function watchPage(id, bvid, pageText) {
   const finishedPages = new Set(video.progress.filter(p => p.done).map(p => p.page));
   main.replaceChildren(el('div', { class: 'watch' },
     el('div', {}, box, el('div', { class: 'info' }, el('h1', {}, video.title),
-      el('div', { class: 'muted' }, el('a', { href: `https://space.bilibili.com/${video.owner_id}`, target: '_blank', rel: 'noopener noreferrer' }, video.owner_name), ` · ${day(video.published)} · ${clock(part.duration)}`)),
+      el('div', { class: 'muted' }, video.owner_id > 0 ? el('a', { href: `https://space.bilibili.com/${video.owner_id}`, target: '_blank', rel: 'noopener noreferrer' }, video.owner_name) : video.owner_name, ` · ${day(video.published)} · ${clock(part.duration)}`)),
       controls, el('p'), done, video.description && el('div', { class: 'description' }, video.description)),
     el('aside', {}, el('div', { class: 'panel' }, el('h2', {}, video.parts.length > 1 ? `选集（${video.parts.length}）` : '本视频'),
       el('div', { class: 'parts' }, video.parts.map(p => el('a', { href: watchLink(bvid, p.page), 'aria-current': p.page === page && 'true', title: p.title },

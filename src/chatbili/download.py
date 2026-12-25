@@ -1,4 +1,4 @@
-"""Download Bilibili videos by BV id, av id, video URL, or b23.tv short link."""
+"""Download Bilibili videos and bangumi by BV/av/ep/ss/md id, URL, or b23.tv link."""
 
 from __future__ import annotations
 
@@ -8,34 +8,58 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
+from chatbili.native import (
+    BiliSession,
+    DEFAULT_THREADS,
+    NativeDownloadError,
+    download_danmaku_xml,
+    download_episode_native,
+    resolve_episodes,
+)
+
 DEFAULT_QUALITY = 1080
+DEFAULT_ENGINE: Literal["native", "yt-dlp"] = "native"
 
 _BV_RE = re.compile(r"[Bb][Vv](1[0-9A-Za-z]{9})")
 _AV_RE = re.compile(r"[Aa][Vv]([0-9]+)")
+_EP_RE = re.compile(r"[Ee][Pp]([0-9]+)")
+_SS_RE = re.compile(r"[Ss][Ss]([0-9]+)")
+_MD_RE = re.compile(r"[Mm][Dd]([0-9]+)")
 
 
 class BiliDownloadError(RuntimeError):
-    """A video could not be resolved or downloaded."""
+    """A video or bangumi episode could not be resolved or downloaded."""
 
 
 @dataclass(frozen=True)
 class VideoTarget:
-    """A video id (``BV...`` or ``av...``) with an optional 1-based part number."""
+    """A Bilibili id (``BV...``, ``av...``, ``ep...``, ``ss...``, or ``md...``) with optional 1-based part."""
 
     video_id: str
     page: int | None = None
 
     @property
+    def is_bangumi(self) -> bool:
+        return self.video_id.startswith(("ep", "ss", "md"))
+
+    @property
     def url(self) -> str:
+        if self.video_id.startswith("ep"):
+            return f"https://www.bilibili.com/bangumi/play/{self.video_id}"
+        if self.video_id.startswith("ss"):
+            return f"https://www.bilibili.com/bangumi/play/{self.video_id}"
+        if self.video_id.startswith("md"):
+            return f"https://www.bilibili.com/bangumi/media/{self.video_id}"
         base = f"https://www.bilibili.com/video/{self.video_id}/"
         return f"{base}?p={self.page}" if self.page else base
 
 
 @dataclass(frozen=True)
 class DownloadedVideo:
-    """One downloaded part. ``height`` is None for audio-only downloads."""
+    """One downloaded part or episode. ``height`` is None for audio-only downloads."""
 
     video_id: str
     title: str
@@ -53,6 +77,12 @@ def _parse_id(text: str) -> str | None:
         return f"BV{match.group(1)}"
     if match := _AV_RE.fullmatch(text):
         return f"av{match.group(1)}"
+    if match := _EP_RE.fullmatch(text):
+        return f"ep{match.group(1)}"
+    if match := _SS_RE.fullmatch(text):
+        return f"ss{match.group(1)}"
+    if match := _MD_RE.fullmatch(text):
+        return f"md{match.group(1)}"
     return None
 
 
@@ -66,9 +96,9 @@ def _resolve_short_link(url: str) -> str:
 
 
 def parse_target(raw: str) -> VideoTarget:
-    """Parse user input. Only b23.tv short links need network access.
+    """Parse user input. Only b23.tv / bili2233.cn short links need network access.
 
-    Raises ValueError when the input does not name a Bilibili video.
+    Raises ValueError when the input does not name a Bilibili video or bangumi.
     """
     text = raw.strip()
     if video_id := _parse_id(text):
@@ -76,16 +106,17 @@ def parse_target(raw: str) -> VideoTarget:
 
     url = text if "://" in text else f"https://{text}"
     parts = urlsplit(url)
-    if _host_matches(parts.hostname, "b23.tv"):
+    if _host_matches(parts.hostname, "b23.tv") or _host_matches(parts.hostname, "bili2233.cn"):
         parts = urlsplit(_resolve_short_link(url))
     if _host_matches(parts.hostname, "bilibili.com"):
         for segment in parts.path.split("/"):
             if video_id := _parse_id(segment):
                 page = parse_qs(parts.query).get("p", [""])[0]
                 valid_page = page.isascii() and page.isdigit() and int(page) > 0
-                return VideoTarget(video_id, int(page) if valid_page else None)
+                return VideoTarget(video_id, int(page) if valid_page and not video_id.startswith(("ep", "ss", "md")) else None)
     raise ValueError(
-        f"Not a Bilibili video: {raw!r}. Expected a BV id, av id, video URL, or b23.tv link."
+        f"Not a Bilibili video or bangumi: {raw!r}. "
+        "Expected a BV/av/ep/ss/md id, video or bangumi URL, or b23.tv link."
     )
 
 
@@ -108,6 +139,7 @@ def _build_options(
     audio_only: bool,
     danmaku: bool,
     cookies_from_browser: str | None,
+    cookies: str | Path | None,
     ffmpeg: str,
 ) -> dict:
     options: dict = {
@@ -137,6 +169,8 @@ def _build_options(
         options["subtitleslangs"] = ["danmaku"]
     if cookies_from_browser:
         options["cookiesfrombrowser"] = (cookies_from_browser,)
+    if cookies:
+        options["cookiefile"] = str(Path(cookies).expanduser())
     return options
 
 
@@ -156,65 +190,98 @@ def _to_result(entry: dict) -> DownloadedVideo:
 
 
 def download_danmaku(target: str, page: int, output_dir: str | Path) -> Path | None:
-    """Save the current danmaku of one part as XML. Return None when there is none."""
-    from yt_dlp import YoutubeDL
-    from yt_dlp.utils import YoutubeDLError
-
-    parsed = VideoTarget(parse_target(target).video_id, page)
-    options = {
-        "outtmpl": str(Path(output_dir).resolve()).replace("%", "%%") + "/%(id)s.%(ext)s",
-        "logtostderr": True,
-        "skip_download": True,
-        "writesubtitles": True,
-        "subtitleslangs": ["danmaku"],
-        "overwrites": True,
-        "extractor_retries": 3,
-    }
-    try:
-        with YoutubeDL(options) as downloader:
-            info = downloader.extract_info(parsed.url, download=True) or {}
-    except YoutubeDLError as exc:
-        raise BiliDownloadError(str(exc)) from exc
-    path = ((info.get("requested_subtitles") or {}).get("danmaku") or {}).get("filepath")
-    return Path(path) if path else None
-
-
-def download_video(
-    target: str,
-    output_dir: str | Path = ".",
-    *,
-    page: int | None = None,
-    quality: int = DEFAULT_QUALITY,
-    audio_only: bool = False,
-    danmaku: bool = False,
-    cookies_from_browser: str | None = None,
-    on_progress: Callable[[int], None] | None = None,
-) -> list[DownloadedVideo]:
-    """Download a video and return one result per part.
-
-    All parts are downloaded unless ``page`` or a ``?p=N`` URL selects one.
-    ``quality`` caps the resolution, for example 1080 or 720. An existing file for
-    the same part is reused, even if it was downloaded at another quality.
-
-    ``on_progress`` receives the total number of bytes downloaded so far.
-
-    Raises ValueError for invalid input and BiliDownloadError when a download fails.
-    """
-    if page is not None and page < 1:
-        raise ValueError(f"page must be 1 or greater, got {page}.")
-    from yt_dlp import YoutubeDL
-    from yt_dlp.utils import YoutubeDLError
-
+    """Save the current danmaku of one video part or bangumi episode as XML."""
     parsed = parse_target(target)
-    if page is not None:
-        parsed = VideoTarget(parsed.video_id, page)
     directory = Path(output_dir).expanduser().resolve()
+    try:
+        session = BiliSession()
+        episodes = resolve_episodes(session, parsed.video_id, page=page)
+        if not episodes:
+            return None
+        ep = episodes[0]
+        return download_danmaku_xml(session, ep.cid, directory / f"{ep.episode_id}.danmaku.xml")
+    except NativeDownloadError as exc:
+        raise BiliDownloadError(str(exc)) from exc
+
+
+def _download_with_native(
+    parsed: VideoTarget,
+    directory: Path,
+    *,
+    quality: int,
+    audio_only: bool,
+    danmaku: bool,
+    cookies: str | Path | None,
+    cookies_from_browser: str | None,
+    threads: int,
+    on_progress: Callable[[int], None] | None,
+) -> list[DownloadedVideo]:
+    ffmpeg = find_ffmpeg()
+    try:
+        session = BiliSession(cookies_file=cookies, cookies_from_browser=cookies_from_browser)
+        episodes = resolve_episodes(session, parsed.video_id, page=parsed.page)
+        if not episodes:
+            raise BiliDownloadError(f"No video or episode was found at {parsed.url}.")
+        directory.mkdir(parents=True, exist_ok=True)
+        results: list[DownloadedVideo] = []
+        completed_bytes = 0
+        for ep in episodes:
+            ep_progress = None
+            if on_progress is not None:
+                base = completed_bytes
+
+                def report(n: int, *, _base: int = base) -> None:
+                    on_progress(_base + n)
+
+                ep_progress = report
+            path, height, danmaku_path = download_episode_native(
+                session,
+                ep,
+                directory,
+                quality=quality,
+                audio_only=audio_only,
+                danmaku=danmaku,
+                threads=threads,
+                ffmpeg=ffmpeg,
+                on_progress=ep_progress,
+            )
+            if path.is_file():
+                completed_bytes += path.stat().st_size
+            results.append(
+                DownloadedVideo(
+                    video_id=ep.episode_id,
+                    title=ep.title,
+                    path=path,
+                    height=height,
+                    danmaku_path=danmaku_path,
+                )
+            )
+        return results
+    except NativeDownloadError as exc:
+        raise BiliDownloadError(str(exc)) from exc
+
+
+def _download_with_yt_dlp(
+    parsed: VideoTarget,
+    directory: Path,
+    *,
+    quality: int,
+    audio_only: bool,
+    danmaku: bool,
+    cookies: str | Path | None,
+    cookies_from_browser: str | None,
+    on_progress: Callable[[int], None] | None,
+) -> list[DownloadedVideo]:
+    from yt_dlp import YoutubeDL
+    from yt_dlp.utils import YoutubeDLError
+
     options = _build_options(
         directory,
         quality=quality,
         audio_only=audio_only,
         danmaku=danmaku,
         cookies_from_browser=cookies_from_browser,
+        cookies=cookies,
         ffmpeg=find_ffmpeg(),
     )
     if on_progress is not None:
@@ -240,9 +307,71 @@ def download_video(
     return results
 
 
+def download_video(
+    target: str,
+    output_dir: str | Path = ".",
+    *,
+    page: int | None = None,
+    quality: int = DEFAULT_QUALITY,
+    audio_only: bool = False,
+    danmaku: bool = False,
+    cookies_from_browser: str | None = None,
+    cookies: str | Path | None = None,
+    threads: int = DEFAULT_THREADS,
+    engine: Literal["native", "yt-dlp"] = DEFAULT_ENGINE,
+    on_progress: Callable[[int], None] | None = None,
+) -> list[DownloadedVideo]:
+    """Download a Bilibili video or bangumi episode/season and return one result per part.
+
+    For UGC videos and ``ss``/``md`` bangumi seasons, all parts/episodes are downloaded unless
+    ``page`` or a ``?p=N`` URL selects one. For a single ``ep`` bangumi link, only that episode
+    is downloaded by default.
+
+    ``quality`` caps the resolution, for example 1080 or 720. ``threads`` controls parallel
+    ranged HTTP chunks in the default ``native`` engine (inspired by Bili23-Downloader).
+    Pass ``engine="yt-dlp"`` to use the legacy yt-dlp engine instead.
+    """
+    if page is not None and page < 1:
+        raise ValueError(f"page must be 1 or greater, got {page}.")
+    if threads < 1:
+        raise ValueError(f"threads must be 1 or greater, got {threads}.")
+    if engine not in ("native", "yt-dlp"):
+        raise ValueError(f"Unsupported engine {engine!r}. Expected 'native' or 'yt-dlp'.")
+
+    parsed = parse_target(target)
+    if page is not None:
+        parsed = VideoTarget(parsed.video_id, page)
+    directory = Path(output_dir).expanduser().resolve()
+
+    if engine == "yt-dlp":
+        return _download_with_yt_dlp(
+            parsed,
+            directory,
+            quality=quality,
+            audio_only=audio_only,
+            danmaku=danmaku,
+            cookies=cookies,
+            cookies_from_browser=cookies_from_browser,
+            on_progress=on_progress,
+        )
+    return _download_with_native(
+        parsed,
+        directory,
+        quality=quality,
+        audio_only=audio_only,
+        danmaku=danmaku,
+        cookies=cookies,
+        cookies_from_browser=cookies_from_browser,
+        threads=threads,
+        on_progress=on_progress,
+    )
+
+
 __all__ = [
     "BiliDownloadError",
+    "DEFAULT_ENGINE",
     "DEFAULT_QUALITY",
+    "DEFAULT_THREADS",
     "DownloadedVideo",
     "VideoTarget",
     "download_danmaku",
