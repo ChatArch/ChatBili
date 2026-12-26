@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.10 - 2026-12-27
+
+### Fixed
+
+- Resolved stored bangumi season parts (`ss...` / `md...`) to their exact `ep<id>` target during web server caching (`Worker.run_download`) and danmaku sync (`/api/cache/{bvid}/{page}/danmaku`), preventing index drift or out-of-range errors when Bilibili returns different episode counts between anonymous and VIP sessions (e.g., trailers omitted for VIP users).
+
 ## 0.0.9 - 2026-12-26
 
 ### Added

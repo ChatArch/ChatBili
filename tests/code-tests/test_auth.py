@@ -185,3 +185,61 @@ def test_cli_auth_status_and_logout(tmp_path, monkeypatch):
     res_out = CliRunner().invoke(main, ["auth", "logout", "--tokens-dir", str(tokens)])
     assert res_out.exit_code == 0 and "Logged out" in res_out.output
     assert not cookie_file.exists()
+
+
+def test_worker_and_danmaku_resolve_bangumi_part_by_ep_id(tmp_path, monkeypatch):
+    from chatbili.download import DownloadedVideo
+    from chatbili.info import VideoInfo, VideoPart
+    from chatbili.web import worker as worker_mod
+
+    app = server.create_app(
+        server.Settings(home=tmp_path / "home", origin="http://127.0.0.1:18097", tokens_dir=tmp_path / "tokens"),
+        auth=FakeAuth(),
+        start_worker=False,
+    )
+    app.state.store.put_video(
+        VideoInfo(
+            bvid="ss1733",
+            title="罗小黑战记",
+            cover="",
+            description="",
+            duration=983,
+            published=1,
+            owner_id=0,
+            owner_name="罗小黑战记",
+            parts=[
+                VideoPart(page=49, title="第46集预告", duration=32, ep_id=7340798),
+                VideoPart(page=50, title="第42话 龙游的风在轻轻地吹", duration=983, ep_id=6762151),
+            ],
+        )
+    )
+    app.state.store.save("alice", "ss1733")
+    app.state.store.request_cache("alice", "ss1733", 50)
+    assert app.state.store.part_target("ss1733", 50) == ("ep6762151", 1)
+
+    seen_dl: list[tuple[str, int]] = []
+
+    def fake_download(target, directory, *, page=None, danmaku=False, cookies=None, on_progress=None):
+        seen_dl.append((target, page))
+        directory.mkdir(parents=True, exist_ok=True)
+        mp4 = directory / "ep6762151.mp4"
+        mp4.write_bytes(b"mp4data")
+        return [DownloadedVideo(video_id=target, title="ep", path=mp4, height=1080, danmaku_path=None)]
+
+    monkeypatch.setattr(worker_mod, "download_video", fake_download)
+    app.state.worker.run_download("ss1733", 50, user="alice")
+    assert seen_dl == [("ep6762151", 1)]
+
+    seen_dm: list[tuple[str, int]] = []
+
+    def fake_dm(target, page, folder, **kwargs):
+        seen_dm.append((target, page))
+        dm = folder / "dm.xml"
+        dm.write_text("<i ><d p='0,1,25,16777215,0,0,0,0'>hi</d></i>", encoding="utf-8")
+        return dm
+
+    monkeypatch.setattr(server, "download_danmaku", fake_dm)
+    client = TestClient(app, headers={"x-user": "alice"})
+    resp = client.post("/api/cache/ss1733/50/danmaku")
+    assert resp.status_code == 200 and resp.json()["count"] == 1
+    assert seen_dm == [("ep6762151", 1)]

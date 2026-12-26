@@ -794,8 +794,13 @@ def _build_site_app(
     def sync_danmaku(bvid: Bvid, page: Page, user: Writer) -> dict:
         folder = cached_file(user, bvid, page, "path").parent
         user_cookies = _cookie_for_user(settings, user)
+        target_id, target_page = store.part_target(bvid, page)
         try:
-            path = download_danmaku(bvid, page, folder, cookies=user_cookies) if user_cookies else download_danmaku(bvid, page, folder)
+            path = (
+                download_danmaku(target_id, target_page, folder, cookies=user_cookies)
+                if user_cookies
+                else download_danmaku(target_id, target_page, folder)
+            )
         except BiliDownloadError as exc:
             raise HTTPException(502, f"同步弹幕失败：{exc}"[:300]) from exc
         if path is None:
