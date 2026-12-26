@@ -133,6 +133,15 @@ class Store:
     def video(self, bvid: str) -> dict | None:
         return self._video(self._one("SELECT * FROM videos WHERE bvid=?", bvid))
 
+    def part_target(self, bvid: str, page: int) -> tuple[str, int]:
+        """Resolve a stored bangumi season part to its stable ``ep<id>`` target when available."""
+        if bvid.startswith(("ss", "md")):
+            row = self.video(bvid)
+            for part in (row or {}).get("parts") or ():
+                if part.get("page") == page and part.get("ep_id"):
+                    return f"ep{int(part['ep_id'])}", 1
+        return bvid, page
+
     # personal lists -------------------------------------------------------
     def save(self, user: str, bvid: str) -> None:
         with self._write() as db:

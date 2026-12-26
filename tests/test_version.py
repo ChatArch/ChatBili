@@ -2,4 +2,4 @@ from chatbili import __version__
 
 
 def test_version_present():
-    assert __version__ == "0.0.9"
+    assert __version__ == "0.0.10"

@@ -86,9 +86,10 @@ class Worker:
                 self.store.cache_size(bvid, page, size)
 
         cookies = self.cookie_resolver(user) if self.cookie_resolver else None
+        target_id, target_page = self.store.part_target(bvid, page)
         try:
             video = download_video(
-                bvid, self.folder(bvid, page), page=page, danmaku=True,
+                target_id, self.folder(bvid, page), page=target_page, danmaku=True,
                 cookies=cookies, on_progress=progress)[0]
             unused = self.store.finish_cache(
                 bvid, page, status="ready", path=str(video.path), size=video.path.stat().st_size,
