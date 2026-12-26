@@ -494,11 +494,107 @@ async function newsPage(id) {
 }
 
 // ---------- my space ----------
+function biliAuthSection(onChanged) {
+  const statusBox = el('div', { class: 'muted' }, '正在检查 B 站登录态…');
+  const qrBox = el('div', { class: 'qr-wrap', hidden: true });
+  let stopPoll = () => {};
+
+  const stop = () => { stopPoll(); stopPoll = () => {}; };
+
+  const startQr = async () => {
+    stop();
+    qrBox.hidden = false;
+    qrBox.replaceChildren(el('span', { class: 'muted' }, '正在生成二维码…'));
+    try {
+      const qr = await api('/api/bili-auth/qrcode', 'POST');
+      const img = el('img', {
+        class: 'qr-img',
+        src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`,
+        alt: 'B 站扫码登录二维码',
+      });
+      const tip = el('div', { class: 'muted' }, '请用手机 B 站 App 扫码确认');
+      qrBox.replaceChildren(
+        img,
+        el('div', { class: 'qr-info' },
+          tip,
+          el('div', { class: 'row' },
+            action('刷新', startQr),
+            el('button', { type: 'button', class: 'plain', onclick: () => { stop(); qrBox.hidden = true; qrBox.replaceChildren(); } }, '取消'))),
+      );
+      let active = true;
+      let timer = null;
+      const cancel = () => { active = false; clearTimeout(timer); };
+      stopPoll = cancel;
+      cleanup.push(cancel);
+      const tick = async () => {
+        if (!active) return;
+        try {
+          const res = await api(`/api/bili-auth/qrcode/${encodeURIComponent(qr.qrcode_key)}`);
+          if (!active) return;
+          tip.textContent = res.message || res.status;
+          if (res.status === 'confirmed') {
+            stop();
+            qrBox.hidden = true;
+            qrBox.replaceChildren();
+            toast(res.account && res.account.uname ? `已登录 B 站：${res.account.uname}` : '已登录 B 站');
+            await loadStatus();
+            if (onChanged) await onChanged();
+            return;
+          }
+          if (res.status === 'expired' || res.status === 'error') {
+            stop();
+            return;
+          }
+        } catch (err) {
+          if (!active) return;
+          tip.textContent = err.message || '查询扫码状态失败';
+          stop();
+          return;
+        }
+        timer = setTimeout(tick, 2000);
+      };
+      timer = setTimeout(tick, 2000);
+    } catch (err) {
+      qrBox.replaceChildren(el('span', { class: 'error' }, err.message || '生成二维码失败'));
+    }
+  };
+
+  const loadStatus = async () => {
+    try {
+      const st = await api('/api/bili-auth/status');
+      if (st.logged_in) {
+        statusBox.replaceChildren(el('div', { class: 'row' },
+          el('strong', {}, st.uname || (st.mid ? `UID ${st.mid}` : '已登录')),
+          st.mid && el('span', { class: 'muted' }, `UID ${st.mid}`),
+          st.is_vip && el('span', { class: 'pill' }, st.vip_label || '大会员'),
+          action('重新扫码', startQr, 'plain'),
+          action('退出 B 站', async () => {
+            await api('/api/bili-auth', 'DELETE');
+            toast('已退出 B 站登录');
+            await loadStatus();
+            if (onChanged) await onChanged();
+          }, 'plain danger')));
+      } else {
+        statusBox.replaceChildren(el('div', { class: 'row' },
+          el('span', { class: 'muted' }, '未登录（扫码后可缓存大会员番剧与高码率）'),
+          action('扫码登录', startQr, 'primary')));
+      }
+    } catch (err) {
+      statusBox.replaceChildren(el('span', { class: 'error' }, err.message || '读取 B 站登录态失败'));
+    }
+  };
+  loadStatus();
+
+  return el('section', {},
+    el('div', { class: 'head' }, el('h2', {}, 'B 站扫码登录')),
+    el('div', { class: 'panel' }, statusBox, qrBox));
+}
 function spaceSettings(data, show) {
   const name = el('input', { type: 'text', 'aria-label': '昵称', maxlength: 40, required: true }); name.value = me.display_name || '';
   const uid = el('input', { type: 'text', 'aria-label': 'B 站 UID', placeholder: 'UID 或空间链接（space.bilibili.com/…）', required: true });
   return [
-    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '在这里管理自己的 B 站账号（当前填 UID 只读公开投稿，后续可接入 B 站扫码鉴权）。公开投稿会显示在“投稿”和首页“我的投稿”里。'),
+    biliAuthSection(() => show(true)),
+    el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '扫码登录后会自动绑定当前账号；也可以手动添加 UID 展示公开投稿。'),
       form(el('form', { class: 'inline' }, uid, el('button', { class: 'primary' }, '绑定')), async () => { await api('/api/follows', 'POST', { uploader: uid.value, mine: true }); await show(); toast('已绑定，正在读取投稿'); poll(() => show(true), 3000); }),
       data.accounts.length ? el('div', { class: 'list' }, data.accounts.map(a => el('div', { class: 'item' },
         el('div', { class: 'grow' }, el('a', { href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`), el('div', { class: a.error && !a.refreshing ? 'error' : 'muted' }, a.refreshing ? '正在读取投稿…' : a.error || `UID ${a.id}`)),
@@ -518,7 +614,7 @@ async function spacePage(id, tabName) {
   const show = async quiet => {
     const data = await api('/api/me');
     if (!sameRoute(id)) return false;
-    if (tab === 'settings' && quiet && main.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return true;
+    if (tab === 'settings' && quiet && (main.querySelector('.qr-wrap:not([hidden])') || (main.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))) return true;
     const busy = data.accounts.some(a => a.refreshing);
     const stat = (label, value, href) => el('a', { href }, el('strong', {}, value), el('span', { class: 'muted' }, label));
     const grid = (list, make, empty) => list.length ? el('div', { class: 'grid' }, list.map(make)) : el('div', { class: 'empty' }, empty);
@@ -540,7 +636,10 @@ async function spacePage(id, tabName) {
     main.replaceChildren(
       el('div', { class: 'panel space' }, el('span', { class: 'avatar big', 'aria-hidden': 'true' }, initial()),
         el('div', { class: 'who' }, el('h1', {}, me.display_name || '我的主页'),
-          el('div', { class: 'muted' }, data.accounts.length ? ['B 站账号：', data.accounts.flatMap((a, n) => [n ? '、' : '', el('a', { class: 'link', href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`)])] : '未绑定 B 站账号')),
+          el('div', { class: 'muted' },
+            data.accounts.length ? ['B 站账号：', data.accounts.flatMap((a, n) => [n ? '、' : '', el('a', { class: 'link', href: `https://space.bilibili.com/${a.id}`, target: '_blank', rel: 'noopener noreferrer' }, a.name || `UID ${a.id}`)])] : '未绑定 B 站账号',
+            ' · ',
+            el('a', { class: 'link', href: '#/me/settings' }, data.bili_logged_in ? '已扫码登录' : '扫码登录 B 站'))),
 
         el('div', { class: 'stats' }, stat('关注', data.following, '#/follows'), stat('缓存', data.cached, '#/cache'), stat(`共 ${bytes(data.quota)}`, bytes(data.used), '#/cache'))),
       el('div', { class: 'tabs' }, SPACE_TABS.map(([key, label]) => el('a', { href: `#/me/${key}`, 'aria-current': key === tab && 'page' }, key in counts ? `${label} ${counts[key]}` : label))),

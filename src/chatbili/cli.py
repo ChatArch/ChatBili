@@ -107,6 +107,117 @@ def download(
             click.echo(video.danmaku_path)
 
 
+@main.group("auth")
+def auth() -> None:
+    """Manage Bilibili QR code login cookies."""
+
+
+@auth.command("login")
+@click.option(
+    "--tokens-dir",
+    type=click.Path(file_okay=False),
+    help="Token directory (default: $CHATARCH_HOME/tokens/ChatBili).",
+)
+@click.option(
+    "--timeout",
+    type=click.IntRange(min=10, max=300),
+    default=180,
+    show_default=True,
+    help="Seconds to wait for QR confirmation.",
+)
+def auth_login(tokens_dir, timeout):
+    """Sign in to Bilibili by scanning an official QR code."""
+    import time
+    from pathlib import Path
+
+    from chatbili.auth import (
+        BiliAuthError,
+        default_cli_cookie_path,
+        generate_qrcode,
+        poll_qrcode,
+        render_terminal_qr,
+    )
+
+    dest = default_cli_cookie_path(Path(tokens_dir).expanduser() if tokens_dir else None)
+    try:
+        qr = generate_qrcode()
+    except BiliAuthError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(render_terminal_qr(qr.url))
+    click.echo(f"URL: {qr.url}")
+    click.echo("请使用手机 B 站 App 扫码并在手机上确认登录…", err=True)
+
+    deadline = time.monotonic() + timeout
+    last_status = ""
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        try:
+            res = poll_qrcode(qr.qrcode_key, cookie_path=dest)
+        except BiliAuthError as exc:
+            raise click.ClickException(str(exc)) from exc
+        if res.status != last_status:
+            last_status = res.status
+            click.echo(res.message, err=True)
+        if res.status == "confirmed":
+            acc = res.account
+            if acc and acc.logged_in:
+                vip = f" ({acc.vip_label or '大会员'})" if acc.is_vip else ""
+                click.echo(f"Logged in as {acc.uname or acc.mid} (UID {acc.mid}){vip}")
+            else:
+                click.echo("Logged in.")
+            click.echo(f"Saved cookies (0600): {dest}")
+            return
+        if res.status in ("expired", "error"):
+            raise click.ClickException(res.message)
+    raise click.ClickException("Timed out waiting for QR code confirmation.")
+
+
+@auth.command("status")
+@click.option(
+    "--tokens-dir",
+    type=click.Path(file_okay=False),
+    help="Token directory (default: $CHATARCH_HOME/tokens/ChatBili).",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def auth_status(tokens_dir, as_json):
+    """Check current Bilibili login and VIP status."""
+    import json
+    from pathlib import Path
+
+    from chatbili.auth import default_cli_cookie_path, inspect_account
+
+    path = default_cli_cookie_path(Path(tokens_dir).expanduser() if tokens_dir else None)
+    acc = inspect_account(path)
+    if as_json:
+        click.echo(json.dumps(acc.to_dict(), ensure_ascii=False, indent=2))
+        return
+    if not acc.logged_in:
+        click.echo("Not logged in.")
+        return
+    vip = f" · {acc.vip_label or '大会员'}" if acc.is_vip else ""
+    click.echo(f"{acc.uname or acc.mid} (UID {acc.mid}){vip}")
+
+
+@auth.command("logout")
+@click.option(
+    "--tokens-dir",
+    type=click.Path(file_okay=False),
+    help="Token directory (default: $CHATARCH_HOME/tokens/ChatBili).",
+)
+def auth_logout(tokens_dir):
+    """Delete stored Bilibili login cookies."""
+    from pathlib import Path
+
+    from chatbili.auth import BiliAuthError, clear_cookies, default_cli_cookie_path
+
+    path = default_cli_cookie_path(Path(tokens_dir).expanduser() if tokens_dir else None)
+    try:
+        removed = clear_cookies(path)
+    except BiliAuthError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Logged out." if removed else "No stored Bilibili cookies found.")
+
+
 @main.command("serve")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on.")
 @click.option("--port", type=int, default=18097, show_default=True, help="Port to listen on.")

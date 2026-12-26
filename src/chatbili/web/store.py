@@ -341,9 +341,16 @@ class Store:
     def next_cache(self) -> dict | None:
         with self._write() as db:
             row = db.execute("SELECT * FROM caches WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
-            if row:
-                db.execute("UPDATE caches SET status='running' WHERE bvid=? AND page=?", (row["bvid"], row["page"]))
-            return dict(row) if row else None
+            if not row:
+                return None
+            db.execute("UPDATE caches SET status='running' WHERE bvid=? AND page=?", (row["bvid"], row["page"]))
+            req = db.execute(
+                "SELECT user FROM cache_users WHERE bvid=? AND page=? ORDER BY added DESC LIMIT 1",
+                (row["bvid"], row["page"]),
+            ).fetchone()
+            item = dict(row)
+            item["user"] = req["user"] if req else None
+            return item
 
     def requeue_running(self) -> None:
         with self._write() as db:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9 - 2026-12-26
+
+### Added
+
+- Added official Bilibili QR code login (`chatbili.auth` + `chatbili auth {login,status,logout}` + Web UI in `#/me/settings` and `/api/bili-auth/*`) with isolated per-user `0600` Netscape cookie storage under `$CHATARCH_HOME/tokens/ChatBili/`.
+- Wired per-user Bilibili cookies into the web cache `Worker` and default CLI downloads (`CHATBILI_COOKIES_FILE` / `$CHATARCH_HOME/tokens/ChatBili/bilibili-cookies.txt`) so signed-in VIP accounts can cache and download full VIP bangumi episodes and higher bitrates, and auto-bind the signed-in Bilibili UID on confirmation.
+- Prevented VIP preview-only bangumi responses from being silently cached as full episodes when not signed in.
+
 ## 0.0.8 - 2026-12-26
 
 ### Added

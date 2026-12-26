@@ -55,7 +55,7 @@ chatbili download BV17x411w7KC --threads 8 --engine native    # Native multi-thr
 
 BV/av ids, bangumi `ep`/`ss`/`md` ids, video/bangumi URLs (`?p=N` selects that part), and `b23.tv` / `bili2233.cn` short links all work; `-o` sets the output directory. By default ChatBili uses its built-in native multi-threaded ranged HTTP engine (filtering P2P/MCDN hosts, 1-byte Range probing, and lossless FFmpeg muxing). File paths go to stdout and progress goes to stderr.
 
-For higher resolutions or VIP bangumi episodes, pass `--cookies-from-browser chrome` or `--cookies cookies.txt`; ChatBili neither stores nor prints cookies. Download only content you are entitled to use.
+For higher resolutions or VIP bangumi episodes, run `chatbili auth login` (or scan the QR code under **My space -> Settings** in the website; cookies are stored per-user with `0600` permissions under `~/.chatarch/tokens/ChatBili/`), or pass `--cookies-from-browser chrome` / `--cookies cookies.txt`. ChatBili never logs or exposes cookies in APIs. Download only content you are entitled to use.
 
 ## Website
 
@@ -70,7 +70,7 @@ chatbili serve
 - **Home**: continue watching, followed uploaders (with horizontal uploader tabs and grouped / mixed view switching), chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
 - **Leisure column**: manage temporary personal recommendation candidate lists with batch import (BV ids, URLs, Markdown tables, or catalog JSON), copyable BV badges, one-click pick (syncs to chosen videos) / dismiss screening, and JSON/text export.
 - **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
-- **My space**: your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore. Bind your own Bilibili accounts by UID in its settings.
+- **My space**: official **Bilibili QR code login** (per-user `0600` cookie store to unlock VIP bangumi & high-bitrate caching and auto-bind your UID), your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
 - **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, and danmaku sync.
 - **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.

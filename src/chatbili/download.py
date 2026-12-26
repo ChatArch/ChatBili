@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
+from chatbili.auth import resolve_default_cookie_file
 from chatbili.native import (
     BiliSession,
     DEFAULT_THREADS,
@@ -189,12 +190,19 @@ def _to_result(entry: dict) -> DownloadedVideo:
     )
 
 
-def download_danmaku(target: str, page: int, output_dir: str | Path) -> Path | None:
+def download_danmaku(
+    target: str,
+    page: int,
+    output_dir: str | Path,
+    *,
+    cookies: str | Path | None = None,
+) -> Path | None:
     """Save the current danmaku of one video part or bangumi episode as XML."""
     parsed = parse_target(target)
     directory = Path(output_dir).expanduser().resolve()
+    effective_cookies = cookies if cookies is not None else resolve_default_cookie_file()
     try:
-        session = BiliSession()
+        session = BiliSession(cookies_file=effective_cookies)
         episodes = resolve_episodes(session, parsed.video_id, page=page)
         if not episodes:
             return None
@@ -342,6 +350,9 @@ def download_video(
     if page is not None:
         parsed = VideoTarget(parsed.video_id, page)
     directory = Path(output_dir).expanduser().resolve()
+    effective_cookies = cookies
+    if effective_cookies is None and cookies_from_browser is None:
+        effective_cookies = resolve_default_cookie_file()
 
     if engine == "yt-dlp":
         return _download_with_yt_dlp(
@@ -350,7 +361,7 @@ def download_video(
             quality=quality,
             audio_only=audio_only,
             danmaku=danmaku,
-            cookies=cookies,
+            cookies=effective_cookies,
             cookies_from_browser=cookies_from_browser,
             on_progress=on_progress,
         )
@@ -360,7 +371,7 @@ def download_video(
         quality=quality,
         audio_only=audio_only,
         danmaku=danmaku,
-        cookies=cookies,
+        cookies=effective_cookies,
         cookies_from_browser=cookies_from_browser,
         threads=threads,
         on_progress=on_progress,

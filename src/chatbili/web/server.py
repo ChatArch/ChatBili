@@ -20,6 +20,15 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Red
 from pydantic import BaseModel, Field
 
 from chatbili import __version__
+from chatbili.auth import (
+    BiliAuthError,
+    clear_cookies,
+    default_tokens_dir,
+    generate_qrcode,
+    inspect_account,
+    poll_qrcode,
+    user_cookie_path,
+)
 from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
 from chatbili.info import BiliInfoError, fetch_video, parse_uploader
 from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
@@ -31,6 +40,8 @@ Bvid = Annotated[str, PathParam(pattern=r"^(?:BV[0-9A-Za-z]{10}|(?:ep|ss)[0-9]+)
 Page = Annotated[int, PathParam(ge=1)]
 DraftId = Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]
 PickListId = Annotated[str, PathParam(pattern=r"^[0-9A-Za-z_-]{4,48}$")]
+QRKey = Annotated[str, PathParam(pattern=r"^[0-9A-Za-z_-]{8,128}$")]
+QR_TTL = 300.0
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
 COVER_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 THEME_TYPES = {
@@ -54,6 +65,8 @@ class Settings:
     login_instance: str = "ChatBili"
     quota_gb: float = 50
     event_command: str | None = None
+    tokens_dir: Path | None = None
+    cookies_file: Path | None = None
 
     def all_origins(self) -> tuple[str, ...]:
         parts = [p.strip().rstrip("/") for p in re.split(r"[,;\s]+", self.origin) if p.strip()]
@@ -66,6 +79,7 @@ class Settings:
         raw_origin = env.get("CHATBILI_PUBLIC_ORIGIN") or "http://127.0.0.1:18097"
         raw_extra = env.get("CHATBILI_EXTRA_ORIGINS") or ""
         extras = tuple(p.strip().rstrip("/") for p in re.split(r"[,;\s]+", raw_extra) if p.strip())
+        raw_cookies = (env.get("CHATBILI_COOKIES_FILE") or "").strip()
         return cls(
             home=Path(env.get("CHATBILI_HOME") or "~/.chatarch/chatbili").expanduser(),
             origin=raw_origin,
@@ -73,6 +87,8 @@ class Settings:
             login_instance=env.get("CHATBILI_LOGIN_INSTANCE") or "ChatBili",
             quota_gb=float(env.get("CHATBILI_USER_QUOTA_GB") or 50),
             event_command=env.get("CHATBILI_CHATEVENT_COMMAND") or None,
+            tokens_dir=default_tokens_dir(),
+            cookies_file=Path(raw_cookies).expanduser() if raw_cookies else None,
         )
 
 
@@ -175,15 +191,34 @@ def _theme_file_in(theme_dir: Path, name: str) -> Path | None:
     return resolved
 
 
+def _cookie_for_user(settings: Settings, user: str | None) -> Path | None:
+    tokens_dir = settings.tokens_dir or (settings.home / "tokens")
+    if user:
+        candidate = user_cookie_path(user, tokens_dir)
+        if not candidate.is_symlink() and candidate.is_file():
+            return candidate
+    if settings.cookies_file and not settings.cookies_file.is_symlink() and settings.cookies_file.is_file():
+        return settings.cookies_file
+    return None
+
+
 def create_app(settings: Settings | None = None, *, auth=None, start_worker: bool = True):
     settings = settings or Settings.from_env()
     settings.home.mkdir(parents=True, exist_ok=True)
     store = Store(settings.home / "chatbili.sqlite3")
-    worker = Worker(store, settings.home / "cache", settings.event_command)
+    worker = Worker(
+        store,
+        settings.home / "cache",
+        settings.event_command,
+        cookie_resolver=lambda user: _cookie_for_user(settings, user),
+    )
     theme_dir = settings.home / "theme"
+    qr_sessions: dict[str, tuple[str, float]] = {}
 
     if auth is not None:
-        return _build_site_app(settings, store, worker, auth=auth, start_worker=start_worker)
+        return _build_site_app(
+            settings, store, worker, auth=auth, start_worker=start_worker, qr_sessions=qr_sessions
+        )
 
     from chatlogin.managed import ManagedUsers
     from chatlogin.managed_web import create_managed_auth
@@ -206,7 +241,9 @@ def create_app(settings: Settings | None = None, *, auth=None, start_worker: boo
             ui=ui,
             allow_insecure_loopback=origin.startswith(("http://127.0.0.1", "http://localhost")),
         )
-        return _build_site_app(settings, store, worker, auth=site_auth, start_worker=run_worker)
+        return _build_site_app(
+            settings, store, worker, auth=site_auth, start_worker=run_worker, qr_sessions=qr_sessions
+        )
 
     if len(origins) == 1:
         return make_site(origins[0], start_worker)
@@ -232,9 +269,12 @@ def _build_site_app(
     *,
     auth,
     start_worker: bool = True,
+    qr_sessions: dict[str, tuple[str, float]] | None = None,
 ) -> FastAPI:
     drafts_dir = settings.home / "drafts"
     theme_dir = settings.home / "theme"
+    tokens_dir = settings.tokens_dir or (settings.home / "tokens")
+    qr_store = qr_sessions if qr_sessions is not None else {}
     quota = int(settings.quota_gb * 1024**3)
 
     def theme_file(name: str) -> Path | None:
@@ -392,6 +432,7 @@ def _build_site_app(
         history = store.history(user)
         return {
             "accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
+            "bili_logged_in": _cookie_for_user(settings, user) is not None,
             "following": sum(not f["mine"] for f in follows),
             "cached": sum(r["status"] == "ready" for r in store.caches(user)),
             "used": store.usage(user), "quota": quota,
@@ -402,6 +443,52 @@ def _build_site_app(
                         for card, h in zip(cards(user, [h["video"] for h in history]), history)],
             "dismissed": cards(user, store.dismissed(user)),
         }
+
+    # Bilibili QR login (per-user 0600 Netscape cookie store) --------------------
+    def _prune_qr() -> None:
+        cutoff = time.monotonic() - QR_TTL
+        for key in [k for k, (_, ts) in qr_store.items() if ts < cutoff]:
+            qr_store.pop(key, None)
+
+    @app.get("/api/bili-auth/status")
+    def bili_auth_status(user: Reader) -> dict:
+        return inspect_account(_cookie_for_user(settings, user)).to_dict()
+
+    @app.post("/api/bili-auth/qrcode")
+    def bili_auth_qrcode(user: Writer) -> dict:
+        _prune_qr()
+        try:
+            qr = generate_qrcode()
+        except BiliAuthError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        qr_store[qr.qrcode_key] = (user, time.monotonic())
+        return {"qrcode_key": qr.qrcode_key, "url": qr.url, "svg": qr.svg}
+
+    @app.get("/api/bili-auth/qrcode/{qrcode_key}")
+    def bili_auth_poll(qrcode_key: QRKey, user: Reader) -> dict:
+        _prune_qr()
+        entry = qr_store.get(qrcode_key)
+        if entry is None or entry[0] != user:
+            raise HTTPException(404, "二维码已失效，请重新生成。")
+        cookie_dest = user_cookie_path(user, tokens_dir)
+        try:
+            result = poll_qrcode(qrcode_key, cookie_path=cookie_dest)
+        except BiliAuthError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        if result.status in ("confirmed", "expired", "error"):
+            qr_store.pop(qrcode_key, None)
+        if result.status == "confirmed" and result.account and result.account.mid:
+            store.follow(user, result.account.mid, mine=True)
+            worker.refresh([result.account.mid])
+        return result.to_dict()
+
+    @app.delete("/api/bili-auth")
+    def bili_auth_logout(user: Writer) -> dict:
+        try:
+            clear_cookies(user_cookie_path(user, tokens_dir))
+        except BiliAuthError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True}
 
     @app.post("/api/videos")
     def add_video(body: VideoInput, user: Writer) -> dict:
@@ -706,8 +793,9 @@ def _build_site_app(
     @app.post("/api/cache/{bvid}/{page}/danmaku")
     def sync_danmaku(bvid: Bvid, page: Page, user: Writer) -> dict:
         folder = cached_file(user, bvid, page, "path").parent
+        user_cookies = _cookie_for_user(settings, user)
         try:
-            path = download_danmaku(bvid, page, folder)
+            path = download_danmaku(bvid, page, folder, cookies=user_cookies) if user_cookies else download_danmaku(bvid, page, folder)
         except BiliDownloadError as exc:
             raise HTTPException(502, f"同步弹幕失败：{exc}"[:300]) from exc
         if path is None:

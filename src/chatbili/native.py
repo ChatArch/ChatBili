@@ -693,9 +693,12 @@ def _fetch_bangumi_playurl(session: BiliSession, ep: ResolvedEpisode, *, quality
 
     is_preview = bool(result.get("is_preview"))
     if is_preview:
-        print(
-            f"Warning: {ep.episode_id} returned a preview stream only (VIP/login may be required for full episode).",
-            file=sys.stderr,
+        if session.is_logged_in:
+            raise NativeDownloadError(
+                f"Bangumi {ep.episode_id} only returned a preview stream (VIP or region limit)."
+            )
+        raise NativeDownloadError(
+            f"该集（{ep.episode_id}）为大会员专享，未登录仅能试看；请先在「我的主页 · 设置」扫码登录 B 站（或使用 chatbili auth login）后再缓存/下载。"
         )
 
     # Free full bangumi episodes often cap anonymous PGC playurl at 480P while allowing

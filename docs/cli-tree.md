@@ -12,6 +12,10 @@ chatbili
 ├── --version                  # 输出当前包版本
 ├── --tree                     # 输出带参数签名的真实 CLI 树
 ├── --tree-brief               # 保留命令节点和说明，但省略参数签名
+├── auth                       # 管理 B 站官方扫码登录态
+│   ├── login                  # 生成终端二维码并扫码保存 0600 Cookie
+│   ├── logout                 # 删除已保存的 B 站登录 Cookie
+│   └── status                 # 查看当前 B 站登录与大会员状态
 ├── download [TARGET]          # 按 BV/av/ep/ss/md 号或链接下载视频/番剧
 ├── leisure                    # 管理个人休闲推荐候选清单
 │   ├── create <TITLE>         # 新建或更新候选清单
