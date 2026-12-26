@@ -25,6 +25,13 @@ chatbili.download
 ├── DownloadedVideo                       # video_id、title、path、height、danmaku_path
 └── BiliDownloadError                     # 解析短链或下载失败
 
+chatbili.auth
+├── generate_qrcode() -> QRSession        # 请求 B 站官方登录二维码并生成内联 SVG
+├── poll_qrcode(qrcode_key, *, cookie_path) -> QRPollResult
+├── inspect_account(cookie_path) -> BiliAccount
+├── clear_cookies(cookie_path) -> bool
+└── default_tokens_dir() / user_cookie_path(user_id, tokens_dir)
+
 chatbili.native
 ├── BiliSession                           # Cookie、buvid3/b_nut、WBI 签名与 Range CDN 探测
 ├── resolve_episodes(session, video_id, page=None) -> list[ResolvedEpisode]

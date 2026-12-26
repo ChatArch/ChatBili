@@ -6,6 +6,7 @@ import logging
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from chatbili.download import download_video
@@ -28,8 +29,15 @@ PAUSE = 8  # seconds between two uploaders
 class Worker:
     """One download at a time and one refresh at a time, to stay gentle with Bilibili."""
 
-    def __init__(self, store: Store, cache_dir: Path, event_command: str | None = None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        cache_dir: Path,
+        event_command: str | None = None,
+        cookie_resolver: Callable[[str | None], Path | None] | None = None,
+    ) -> None:
         self.store, self.cache_dir, self.event_command = store, cache_dir, event_command
+        self.cookie_resolver = cookie_resolver
         self._stop = threading.Event()
         self._download = threading.Event()
         self._refresh = threading.Event()
@@ -66,9 +74,9 @@ class Worker:
                 self._download.wait()
                 self._download.clear()
                 continue
-            self.run_download(job["bvid"], job["page"])
+            self.run_download(job["bvid"], job["page"], user=job.get("user"))
 
-    def run_download(self, bvid: str, page: int) -> None:
+    def run_download(self, bvid: str, page: int, *, user: str | None = None) -> None:
         last = 0.0
 
         def progress(size: int) -> None:
@@ -77,9 +85,11 @@ class Worker:
                 last = time.monotonic()
                 self.store.cache_size(bvid, page, size)
 
+        cookies = self.cookie_resolver(user) if self.cookie_resolver else None
         try:
             video = download_video(
-                bvid, self.folder(bvid, page), page=page, danmaku=True, on_progress=progress)[0]
+                bvid, self.folder(bvid, page), page=page, danmaku=True,
+                cookies=cookies, on_progress=progress)[0]
             unused = self.store.finish_cache(
                 bvid, page, status="ready", path=str(video.path), size=video.path.stat().st_size,
                 height=video.height, danmaku=str(video.danmaku_path) if video.danmaku_path else None)

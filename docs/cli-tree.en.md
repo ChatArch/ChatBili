@@ -12,6 +12,10 @@ chatbili
 ├── --version                  # Print the current package version
 ├── --tree                     # Print the registered CLI tree with parameter signatures
 ├── --tree-brief               # Keep command nodes and descriptions, but omit signatures
+├── auth                       # Manage Bilibili QR code login cookies
+│   ├── login                  # Sign in via official Bilibili QR code (0600 cookie store)
+│   ├── logout                 # Delete stored Bilibili login cookies
+│   └── status                 # Check current Bilibili login and VIP status
 ├── download [TARGET]          # Download a video or bangumi by BV/av/ep/ss/md id or link
 ├── leisure                    # Manage personal leisure recommendation candidate lists
 │   ├── create <TITLE>         # Create or update a leisure candidate list
