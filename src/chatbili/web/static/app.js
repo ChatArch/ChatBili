@@ -731,7 +731,7 @@ async function watchPage(id, bvid, pageText) {
   const part = video.parts.find(p => p.page === page) || video.parts[0];
   document.title = `${video.title} - ChatBili`;
   api(`/api/videos/${bvid}/${page}/visit`, 'PUT').catch(() => {});
-  const box = el('div', { class: 'player' }), controls = el('div'), done = el('div');
+  const box = el('div', { class: 'player' }), controls = el('div'), done = el('div'), aside = el('aside');
   const cacheOf = () => video.caches.find(c => c.page === page);
   const progress = () => video.progress.find(p => p.page === page);
   const saveProgress = (position, finished) => api(`/api/videos/${bvid}/${page}/progress`, 'PUT', { position, done: finished });
@@ -819,26 +819,111 @@ async function watchPage(id, bvid, pageText) {
       action(finished ? '未看完' : '已看完', async () => { await saveProgress(finished ? 0 : part.duration, !finished); await reload(); }),
       action(video.saved ? '移出想看' : '加入想看', async () => { await api(`/api/videos/${bvid}/saved`, video.saved ? 'DELETE' : 'PUT'); await reload(); }),
       !video.followed && video.owner_id > 0 && action('关注 UP', async () => { await api('/api/follows', 'POST', { uploader: String(video.owner_id) }); await reload(); toast('已关注'); }),
+      bvid.startsWith('ep') && action('查看整季', async () => {
+        const res = await api(`/api/videos/${bvid}/season`, 'POST');
+        toast(`已切换到整季：${res.title || res.bvid}`);
+        location.hash = watchLink(res.bvid, res.page || 1);
+      }),
       el('a', { class: 'button', href: biliUrl, target: '_blank', rel: 'noopener noreferrer' }, 'B 站 ↗')));
+
+    // Sidebar: episode list + one-click season/multi-part batch cache
+    const prevParts = aside.querySelector('.parts');
+    const prevScroll = prevParts ? prevParts.scrollTop : 0;
+    const finishedPages = new Set(video.progress.filter(p => p.done).map(p => p.page));
+    const cacheMap = new Map(video.caches.map(c => [c.page, c]));
+    const isSeason = bvid.startsWith('ss') || bvid.startsWith('md');
+    let batchBar = null;
+    let headingText = '本视频';
+    let summaryText = '';
+    if (video.parts.length > 1) {
+      const eligible = video.parts.filter(p => !p.is_trailer);
+      const pool = eligible.length ? eligible : video.parts;
+      let readyCnt = 0, failedEligible = 0, uncachedCnt = 0;
+      for (const p of pool) {
+        const st = (cacheMap.get(p.page) || {}).status;
+        if (st === 'ready') readyCnt++;
+        else if (st === 'queued' || st === 'running') { /* active */ }
+        else { uncachedCnt++; if (st === 'failed') failedEligible++; }
+      }
+      const failedAll = video.caches.filter(c => c.status === 'failed').length;
+      const activeAll = video.caches.filter(c => c.status === 'queued' || c.status === 'running').length;
+      headingText = `选集（${pool.length}）`;
+      summaryText = activeAll > 0
+        ? `已缓 ${readyCnt}/${pool.length} · 进行中 ${activeAll}`
+        : failedAll > 0
+          ? `已缓 ${readyCnt}/${pool.length} · 失败 ${failedAll}`
+          : readyCnt > 0 ? `已缓 ${readyCnt}/${pool.length}` : '';
+
+      const queueBatch = async (failedOnly) => {
+        const res = await api(`/api/cache/${bvid}/batch`, 'POST', { skip_trailers: true, failed_only: failedOnly });
+        const bits = [];
+        if (res.queued) bits.push(`已加入 ${res.queued} 集`);
+        if (res.skipped_trailers) bits.push(`跳过 ${res.skipped_trailers} 预告`);
+        if (!res.queued) bits.push(res.already_active ? '已在队列中' : '全部已缓存');
+        toast(bits.join(' · '));
+        await reload();
+        watchCache();
+      };
+
+      const barItems = [];
+      if (activeAll > 0) {
+        barItems.push(action('取消排队', async () => {
+          const res = await api(`/api/cache/${bvid}/batch?pending_only=true`, 'DELETE');
+          toast(res.removed ? `已取消 ${res.removed} 集` : '没有排队中的任务');
+          await reload();
+        }, 'plain danger'));
+        if (failedAll > 0) barItems.push(action(`重试失败 (${failedAll})`, () => queueBatch(true)));
+      } else if (uncachedCnt > 0 && uncachedCnt === failedEligible && failedAll === failedEligible) {
+        barItems.push(action(`重试失败 (${failedAll})`, () => queueBatch(true), 'primary'));
+      } else if (uncachedCnt > 0) {
+        barItems.push(action(isSeason ? '缓存全季' : '缓存全部', () => queueBatch(false), 'primary'));
+        if (failedAll > 0) barItems.push(action(`重试失败 (${failedAll})`, () => queueBatch(true)));
+      } else if (failedAll > 0) {
+        barItems.push(action(`重试失败 (${failedAll})`, () => queueBatch(true), 'primary'));
+      } else {
+        barItems.push(el('span', { class: 'muted' }, isSeason ? '全季已缓存' : '全部已缓存'));
+      }
+      batchBar = el('div', { class: 'parts-bar' }, ...barItems);
+    }
+    const partsBox = el('div', { class: 'parts' }, video.parts.map(p => {
+      const c = cacheMap.get(p.page);
+      const dot = c && c.status === 'ready'
+        ? el('span', { class: 'part-dot ok', title: `已缓存 ${c.height ? c.height + 'P' : ''}`.trim() })
+        : c && (c.status === 'queued' || c.status === 'running')
+          ? el('span', { class: 'part-dot busy', title: c.status === 'running' ? '缓存中' : '排队中' })
+          : c && c.status === 'failed'
+            ? el('span', { class: 'part-dot err', title: `失败：${c.error || ''}` })
+            : null;
+      return el('a', {
+        href: watchLink(bvid, p.page),
+        class: p.is_trailer ? 'is-trailer' : '',
+        'aria-current': p.page === page && 'true',
+        title: p.title,
+      },
+      el('span', {}, `${finishedPages.has(p.page) ? '✓ ' : ''}${p.page}. ${p.title}`),
+      el('span', { class: 'part-meta' }, p.is_trailer && el('span', { class: 'part-tag' }, '预告'), dot, el('span', { class: 'muted' }, clock(p.duration))));
+    }));
+    aside.replaceChildren(el('div', { class: 'panel' },
+      el('div', { class: 'parts-head' }, el('h2', {}, headingText), summaryText && el('span', { class: 'muted' }, summaryText)),
+      batchBar,
+      partsBox));
+    if (prevScroll) partsBox.scrollTop = prevScroll;
   }
   let polling = false;
   function watchCache() {
     if (polling) return; polling = true;
-    const busy = () => ['queued', 'running'].includes((cacheOf() || {}).status);
+    const busy = () => video.caches.some(c => c.status === 'queued' || c.status === 'running');
     poll(async () => { await reload(); const again = busy(); if (!again) polling = false; return again; }, 1500);
   }
-  const finishedPages = new Set(video.progress.filter(p => p.done).map(p => p.page));
   main.replaceChildren(el('div', { class: 'watch' },
     el('div', {}, box, el('div', { class: 'info' }, el('h1', {}, video.title),
       el('div', { class: 'muted' }, video.owner_id > 0 ? el('a', { href: `https://space.bilibili.com/${video.owner_id}`, target: '_blank', rel: 'noopener noreferrer' }, video.owner_name) : video.owner_name, ` · ${day(video.published)} · ${clock(part.duration)}`)),
       controls, el('p'), done, video.description && el('div', { class: 'description' }, video.description)),
-    el('aside', {}, el('div', { class: 'panel' }, el('h2', {}, video.parts.length > 1 ? `选集（${video.parts.length}）` : '本视频'),
-      el('div', { class: 'parts' }, video.parts.map(p => el('a', { href: watchLink(bvid, p.page), 'aria-current': p.page === page && 'true', title: p.title },
-        el('span', {}, `${finishedPages.has(p.page) ? '✓ ' : ''}${p.page}. ${p.title}`), el('span', { class: 'muted' }, clock(p.duration)))))))));
+    aside));
   const cache = cacheOf();
   if (cache && cache.status === 'ready') local(cache); else online();
   draw();
-  if (cache && ['queued', 'running'].includes(cache.status)) watchCache();
+  if (video.caches.some(c => c.status === 'queued' || c.status === 'running')) watchCache();
 }
 
 // ---------- follows ----------

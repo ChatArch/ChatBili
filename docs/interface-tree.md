@@ -32,6 +32,11 @@ chatbili.auth
 ├── clear_cookies(cookie_path) -> bool
 └── default_tokens_dir() / user_cookie_path(user_id, tokens_dir)
 
+chatbili.info
+├── fetch_video(target, *, cookies=None) -> VideoInfo
+├── fetch_bangumi_episode_season(ep_id, *, cookies=None) -> tuple[VideoInfo, int]
+└── is_part_trailer(part) -> bool         # 识别番剧预告/PV 片段用于整季一键缓存自动跳过
+
 chatbili.native
 ├── BiliSession                           # Cookie、buvid3/b_nut、WBI 签名与 Range CDN 探测
 ├── resolve_episodes(session, video_id, page=None) -> list[ResolvedEpisode]

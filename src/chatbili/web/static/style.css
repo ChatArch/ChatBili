@@ -33,7 +33,12 @@ section{margin-bottom:36px}.head{display:flex;align-items:center;gap:12px;margin
 .player{position:relative;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden}.player iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block}.player>div,.player video{width:100%;height:100%;border:0;display:block}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}.panel+.panel{margin-top:16px}
 .info{margin:16px 0}.description{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0}
-.parts{max-height:420px;overflow:auto;margin:10px -8px 0}.parts a{display:flex;justify-content:space-between;gap:10px;padding:7px 8px;border-radius:6px}.parts a[aria-current]{background:var(--accent-soft);color:var(--accent)}.parts a span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.parts{max-height:420px;overflow:auto;margin:10px -8px 0}.parts a{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 8px;border-radius:6px}.parts a[aria-current]{background:var(--accent-soft);color:var(--accent)}.parts a>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.parts a.is-trailer{opacity:.65}
+.parts-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.parts-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}.parts-bar button{padding:4px 10px;font-size:13px}
+.part-meta{display:inline-flex;align-items:center;gap:6px;flex:none}
+.part-tag{padding:0 5px;border-radius:4px;background:var(--line);color:var(--muted);font-size:11px;line-height:1.5}
+.part-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}.part-dot.ok{background:var(--accent)}.part-dot.busy{background:#e09a2b}.part-dot.err{background:var(--danger)}
 .list{background:var(--panel);border:1px solid var(--line);border-radius:8px}.item{display:flex;align-items:center;gap:14px;padding:12px 16px}.item+.item{border-top:1px solid var(--line)}.item .grow{flex:1;min-width:0}.item .cover{width:128px;flex:none}
 .inline{display:flex;gap:10px;align-items:center;margin-bottom:20px;flex-wrap:wrap}.inline input[type=text]{flex:1;min-width:220px}label.check{display:flex;gap:6px;align-items:center;white-space:nowrap}label.check input{width:auto}
 .field{display:block;margin-bottom:14px}.field>span{display:block;margin-bottom:4px;font-weight:500}.field textarea{min-height:120px;resize:vertical}

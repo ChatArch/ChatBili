@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.11 - 2026-12-27
+
+### Added
+
+- Added one-click season / multi-part batch caching (`POST /api/cache/{bvid}/batch`, `DELETE /api/cache/{bvid}/batch`) with automatic trailer skipping (`is_part_trailer` / `VideoPart.is_trailer`), live progress counter, per-episode cache status indicators, queue cancellation, and one-click retry for failed episodes in the watch page sidebar.
+- Added on-demand **"查看整季"** (`POST /api/videos/{bvid}/season` + `fetch_bangumi_episode_season`) on single-episode bangumi (`ep...`) watch pages so pasted `ep...` links stay single-episode by default and can expand to the full season positioned at that episode in one click (without overwriting an already-cached season's page mapping).
+
 ## 0.0.10 - 2026-12-27
 
 ### Fixed
