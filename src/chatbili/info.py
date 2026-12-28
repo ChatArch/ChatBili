@@ -7,6 +7,7 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from chatbili.download import VideoTarget
@@ -26,6 +27,30 @@ class VideoPart:
     title: str
     duration: int
     ep_id: int | None = None
+    badge: str = ""
+    is_trailer: bool = False
+
+
+_TRAILER_TITLE_RE = re.compile(r"(?:预告|先导|花絮|(?<![A-Za-z0-9])PV(?![A-Za-z0-9]))", re.I)
+
+
+def is_part_trailer(part: dict | VideoPart) -> bool:
+    """Return True when a bangumi part represents a trailer / preview clip."""
+    if isinstance(part, VideoPart):
+        if part.is_trailer:
+            return True
+        badge, title, duration = part.badge, part.title, part.duration
+    else:
+        if part.get("is_trailer"):
+            return True
+        badge = str(part.get("badge") or "")
+        title = str(part.get("title") or "")
+        duration = int(part.get("duration") or 0)
+    if "预告" in badge or badge.strip().upper() == "PV":
+        return True
+    if not badge and 0 < duration <= 120 and _TRAILER_TITLE_RE.search(title):
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -69,7 +94,55 @@ def _parse_duration(value: object) -> int:
     return total
 
 
-def _fetch_bangumi_video(target: VideoTarget) -> VideoInfo:
+def _build_bangumi_season_info(season: dict, fallback_id: str) -> VideoInfo:
+    from chatbili.native import _duration_seconds
+
+    season_title = str(season.get("season_title") or season.get("title") or fallback_id).strip()
+    season_cover = _https(str(season.get("cover") or ""))
+    evaluate = str(season.get("evaluate") or "").strip()
+    up_info = season.get("up_info") or {}
+    owner_id = int(up_info.get("mid") or 0)
+    owner_name = str(up_info.get("uname") or season_title or "番剧").strip()
+
+    main_eps = list(season.get("episodes") or [])
+    if not main_eps:
+        for sec in season.get("section") or []:
+            main_eps.extend(sec.get("episodes") or [])
+    if not main_eps:
+        raise BiliInfoError(f"番剧 {fallback_id} 暂时没有可播放的剧集。")
+    season_id = int(season.get("season_id") or 0)
+    parts: list[VideoPart] = []
+    for idx, ep in enumerate(main_eps, 1):
+        eid = int(ep.get("id") or ep.get("ep_id") or 0) or None
+        label = str(
+            ep.get("show_title")
+            or " ".join(p for p in (str(ep.get("title") or ""), str(ep.get("long_title") or "")) if p)
+            or f"第{idx}话"
+        ).strip()
+        dur = _duration_seconds(ep.get("duration"), is_ms=True)
+        badge = str(ep.get("badge") or "").strip()
+        trailer = bool(
+            ep.get("badge_type") == 1
+            or "预告" in badge
+            or badge.upper() == "PV"
+            or (not badge and 0 < dur <= 120 and _TRAILER_TITLE_RE.search(label))
+        )
+        parts.append(VideoPart(idx, label, dur, ep_id=eid, badge=badge, is_trailer=trailer))
+    first_pub = int(main_eps[0].get("pub_time") or 0)
+    return VideoInfo(
+        bvid=f"ss{season_id}" if season_id else fallback_id,
+        title=season_title,
+        cover=season_cover or _https(str(main_eps[0].get("cover") or "")),
+        description=evaluate,
+        duration=parts[0].duration,
+        published=first_pub,
+        owner_id=owner_id,
+        owner_name=owner_name,
+        parts=parts,
+    )
+
+
+def _fetch_bangumi_video(target: VideoTarget, *, cookies: Path | None = None) -> VideoInfo:
     from chatbili.native import (
         BiliSession,
         NativeDownloadError,
@@ -78,7 +151,7 @@ def _fetch_bangumi_video(target: VideoTarget) -> VideoInfo:
         fetch_bangumi_season,
     )
 
-    session = BiliSession()
+    session = BiliSession(cookies_file=cookies)
     try:
         if target.video_id.startswith("ep"):
             ep_id = int(target.video_id[2:])
@@ -94,16 +167,14 @@ def _fetch_bangumi_video(target: VideoTarget) -> VideoInfo:
             raise BiliBlockedError("B 站暂时限制了读取，请过一会儿再试。") from exc
         raise BiliInfoError(f"读取番剧信息失败：{exc}") from exc
 
-    season_title = str(season.get("season_title") or season.get("title") or target.video_id).strip()
-    season_cover = _https(str(season.get("cover") or ""))
-    evaluate = str(season.get("evaluate") or "").strip()
-    up_info = season.get("up_info") or {}
-    owner_id = int(up_info.get("mid") or 0)
-    owner_name = str(up_info.get("uname") or season_title or "番剧").strip()
-
-    main_eps = list(season.get("episodes") or [])
     if ep_id is not None:
-        pool = list(main_eps)
+        season_title = str(season.get("season_title") or season.get("title") or target.video_id).strip()
+        season_cover = _https(str(season.get("cover") or ""))
+        evaluate = str(season.get("evaluate") or "").strip()
+        up_info = season.get("up_info") or {}
+        owner_id = int(up_info.get("mid") or 0)
+        owner_name = str(up_info.get("uname") or season_title or "番剧").strip()
+        pool = list(season.get("episodes") or [])
         for sec in season.get("section") or []:
             pool.extend(sec.get("episodes") or [])
         ep = next((e for e in pool if int(e.get("id") or e.get("ep_id") or 0) == ep_id), None)
@@ -112,6 +183,8 @@ def _fetch_bangumi_video(target: VideoTarget) -> VideoInfo:
         dur = _duration_seconds(ep.get("duration"), is_ms=True)
         title = _format_bangumi_episode_title(season_title, ep)
         part_title = str(ep.get("show_title") or ep.get("long_title") or ep.get("title") or title).strip()
+        badge = str(ep.get("badge") or "").strip()
+        trailer = bool(ep.get("badge_type") == 1 or "预告" in badge or badge.upper() == "PV")
         return VideoInfo(
             bvid=f"ep{ep_id}",
             title=title,
@@ -121,38 +194,32 @@ def _fetch_bangumi_video(target: VideoTarget) -> VideoInfo:
             published=int(ep.get("pub_time") or 0),
             owner_id=owner_id,
             owner_name=owner_name,
-            parts=[VideoPart(1, part_title, dur, ep_id=ep_id)],
+            parts=[VideoPart(1, part_title, dur, ep_id=ep_id, badge=badge, is_trailer=trailer)],
         )
 
-    if not main_eps:
-        for sec in season.get("section") or []:
-            main_eps.extend(sec.get("episodes") or [])
-    if not main_eps:
-        raise BiliInfoError(f"番剧 {target.video_id} 暂时没有可播放的剧集。")
-    season_id = int(season.get("season_id") or 0)
-    parts: list[VideoPart] = []
-    for idx, ep in enumerate(main_eps, 1):
-        eid = int(ep.get("id") or ep.get("ep_id") or 0) or None
-        label = str(ep.get("show_title") or " ".join(p for p in (str(ep.get("title") or ""), str(ep.get("long_title") or "")) if p) or f"第{idx}话").strip()
-        parts.append(VideoPart(idx, label, _duration_seconds(ep.get("duration"), is_ms=True), ep_id=eid))
-    first_pub = int(main_eps[0].get("pub_time") or 0)
-    return VideoInfo(
-        bvid=f"ss{season_id}" if season_id else target.video_id,
-        title=season_title,
-        cover=season_cover or _https(str(main_eps[0].get("cover") or "")),
-        description=evaluate,
-        duration=parts[0].duration,
-        published=first_pub,
-        owner_id=owner_id,
-        owner_name=owner_name,
-        parts=parts,
-    )
+    return _build_bangumi_season_info(season, target.video_id)
 
 
-def fetch_video(target: VideoTarget) -> VideoInfo:
+def fetch_bangumi_episode_season(ep_id: int, *, cookies: Path | None = None) -> tuple[VideoInfo, int]:
+    """Fetch the full season containing ``ep_id`` and return ``(season_info, matched_page)``."""
+    from chatbili.native import BiliSession, NativeDownloadError, fetch_bangumi_season
+
+    session = BiliSession(cookies_file=cookies)
+    try:
+        season = fetch_bangumi_season(session, ep_id=ep_id)
+    except NativeDownloadError as exc:
+        if "412" in str(exc):
+            raise BiliBlockedError("B 站暂时限制了读取，请过一会儿再试。") from exc
+        raise BiliInfoError(f"读取整季番剧信息失败：{exc}") from exc
+    info = _build_bangumi_season_info(season, f"ep{ep_id}")
+    matched_page = next((p.page for p in info.parts if p.ep_id == ep_id), 1)
+    return info, matched_page
+
+
+def fetch_video(target: VideoTarget, *, cookies: Path | None = None) -> VideoInfo:
     """Return public details of one video or bangumi episode/season."""
     if target.is_bangumi:
-        return _fetch_bangumi_video(target)
+        return _fetch_bangumi_video(target, cookies=cookies)
     key, value = (
         ("aid", target.video_id[2:]) if target.video_id.startswith("av") else ("bvid", target.video_id)
     )

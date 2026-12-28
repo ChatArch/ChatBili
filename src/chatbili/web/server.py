@@ -30,7 +30,7 @@ from chatbili.auth import (
     user_cookie_path,
 )
 from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
-from chatbili.info import BiliInfoError, fetch_video, parse_uploader
+from chatbili.info import BiliInfoError, fetch_bangumi_episode_season, fetch_video, is_part_trailer, parse_uploader
 from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
 from chatbili.web.store import Store
 from chatbili.web.worker import Worker
@@ -149,6 +149,12 @@ class PickBatchInput(BaseModel):
 class PickStatusInput(BaseModel):
     status: Literal["pending", "picked", "dismissed"]
     sync_saved: bool = True
+
+
+class BatchCacheInput(BaseModel):
+    skip_trailers: bool = True
+    failed_only: bool = False
+    pages: list[int] | None = Field(default=None, max_length=500)
 
 
 class _HostDispatcher:
@@ -492,9 +498,10 @@ def _build_site_app(
 
     @app.post("/api/videos")
     def add_video(body: VideoInput, user: Writer) -> dict:
+        user_cookies = _cookie_for_user(settings, user)
         try:
             target = parse_target(body.target)
-            info = fetch_video(target)
+            info = fetch_video(target, cookies=user_cookies) if (user_cookies and target.is_bangumi) else fetch_video(target)
         except ValueError as exc:
             raise HTTPException(400, "没有认出视频或番剧，请粘贴 BV/av/ep/ss/md 号或链接。") from exc
         except (BiliInfoError, BiliDownloadError) as exc:
@@ -503,18 +510,51 @@ def _build_site_app(
         store.save(user, info.bvid)
         return {"bvid": info.bvid, "page": min(target.page or 1, len(info.parts))}
 
+    @app.post("/api/videos/{bvid}/season")
+    def open_bangumi_season(bvid: Bvid, user: Writer) -> dict:
+        if not bvid.startswith("ep"):
+            raise HTTPException(400, "只有单集番剧支持切换到整季。")
+        ep_id = int(bvid[2:])
+        user_cookies = _cookie_for_user(settings, user)
+        try:
+            season_info, matched_page = (
+                fetch_bangumi_episode_season(ep_id, cookies=user_cookies)
+                if user_cookies
+                else fetch_bangumi_episode_season(ep_id)
+            )
+        except BiliInfoError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        existing = store.video(season_info.bvid)
+        if existing is not None and existing.get("hydrated", True):
+            target_bvid = existing["bvid"]
+            target_page = next((p["page"] for p in existing["parts"] if p.get("ep_id") == ep_id), 1)
+            title = existing["title"]
+            part_count = len(existing["parts"])
+        else:
+            store.put_video(season_info)
+            target_bvid = season_info.bvid
+            target_page = matched_page
+            title = season_info.title
+            part_count = len(season_info.parts)
+        store.save(user, target_bvid)
+        return {"bvid": target_bvid, "page": target_page, "title": title, "part_count": part_count}
+
     @app.get("/api/videos/{bvid}")
     def video_detail(bvid: Bvid, user: Reader) -> dict:
         existing = store.video(bvid)
         if existing is None or not existing.get("hydrated", True):
+            user_cookies = _cookie_for_user(settings, user)
+            target = VideoTarget(bvid)
             try:
-                store.put_video(fetch_video(VideoTarget(bvid)), hydrated=True)
+                info = fetch_video(target, cookies=user_cookies) if (user_cookies and target.is_bangumi) else fetch_video(target)
+                store.put_video(info, hydrated=True)
             except BiliInfoError as exc:
                 if existing is None:
                     raise HTTPException(502, str(exc)) from exc
         video = video_or_404(bvid)
+        parts = [{**p, "is_trailer": is_part_trailer(p)} for p in video["parts"]]
         follow = next((f for f in store.follows(user) if f["id"] == video["owner_id"]), None)
-        return {**video, "saved": store.is_saved(user, bvid), "followed": follow is not None,
+        return {**video, "parts": parts, "saved": store.is_saved(user, bvid), "followed": follow is not None,
                 "progress": store.progress(user, bvid),
                 "caches": [cache_view(row) for row in store.caches(user, bvid)]}
 
@@ -756,6 +796,79 @@ def _build_site_app(
     @app.get("/api/cache")
     def cache_list(user: Reader) -> dict:
         return {"items": [cache_view(r) for r in store.caches(user)], "used": store.usage(user), "quota": quota}
+
+    @app.post("/api/cache/{bvid}/batch")
+    def cache_batch_add(bvid: Bvid, body: BatchCacheInput, user: Writer) -> dict:
+        video = video_or_404(bvid)
+        if store.usage(user) >= quota:
+            raise HTTPException(409, "缓存空间已用完，请先删除一些缓存。")
+        parts = video["parts"]
+        valid_pages = {p["page"] for p in parts}
+        skipped_trailers = 0
+        if body.pages is not None:
+            selected_pages: list[int] = []
+            seen: set[int] = set()
+            for pg in body.pages:
+                if pg not in valid_pages:
+                    raise HTTPException(400, f"没有第 {pg} 集")
+                if pg not in seen:
+                    seen.add(pg)
+                    selected_pages.append(pg)
+        else:
+            eligible = [p for p in parts if not (body.skip_trailers and is_part_trailer(p))]
+            skipped_trailers = len(parts) - len(eligible)
+            if not eligible:
+                eligible = list(parts)
+                skipped_trailers = 0
+            selected_pages = [p["page"] for p in eligible]
+
+        existing = {row["page"]: row for row in store.caches(user, bvid)}
+        already_ready = 0
+        already_active = 0
+        queued = 0
+        wake = False
+        for pg in selected_pages:
+            row = existing.get(pg)
+            status = row["status"] if row else None
+            if body.failed_only:
+                if status != "failed":
+                    if status == "ready":
+                        already_ready += 1
+                    elif status in ("queued", "running"):
+                        already_active += 1
+                    continue
+            else:
+                if status == "ready":
+                    already_ready += 1
+                    continue
+                if status in ("queued", "running"):
+                    already_active += 1
+                    continue
+            if store.request_cache(user, bvid, pg):
+                wake = True
+            queued += 1
+        if wake:
+            worker.wake()
+        return {
+            "ok": True,
+            "queued": queued,
+            "already_ready": already_ready,
+            "already_active": already_active,
+            "skipped_trailers": skipped_trailers,
+            "total_eligible": len(selected_pages),
+        }
+
+    @app.delete("/api/cache/{bvid}/batch")
+    def cache_batch_remove(bvid: Bvid, user: Writer, pending_only: bool = True) -> dict:
+        video_or_404(bvid)
+        removed = 0
+        for row in store.caches(user, bvid):
+            if pending_only and row["status"] == "ready":
+                continue
+            if store.release_cache(user, bvid, row["page"]):
+                worker.remove_files(bvid, row["page"])
+            removed += 1
+        return {"ok": True, "removed": removed}
 
     @app.post("/api/cache/{bvid}/{page}")
     def cache_add(bvid: Bvid, page: Page, user: Writer) -> dict:

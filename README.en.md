@@ -72,7 +72,7 @@ chatbili serve
 - **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
 - **My space**: official **Bilibili QR code login** (per-user `0600` cookie store to unlock VIP bangumi & high-bitrate caching and auto-bind your UID), your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
-- **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, and danmaku sync.
+- **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, danmaku sync, one-click season/multi-part batch caching (auto-skipping trailers, live progress, cancel queue, and retry failed), and on-demand "View full season" on single-episode bangumi pages.
 - **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.
 
 Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pauses and is retried after 20 minutes.
