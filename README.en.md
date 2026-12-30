@@ -83,7 +83,7 @@ Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pa
 
 The website processes two episodes concurrently by default. Its cache view shows sampled rates for active tasks and the amount of media delivered by ChatMesh on completed entries.
 
-Optionally use [ChatMesh 0.3.0 or later](https://arch.gh.wzhecnu.cn/ChatMesh/en/config/#https-connect) for additional HTTPS paths. Both nodes must be direct members. On the exit set `CHATMESH_HTTPS_PEERS` to the requesting member's full ID and `CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`. On the website set `CHATBILI_MESH_PEERS` to the exit name or ID. The website handles authorization, TLS, URLs, scheduling, verification and storage. The exit sees a hostname and encrypted traffic only. Existing playback permissions apply. Failed ranges fall back to the website host.
+Optionally use [ChatMesh 0.3.0 or later](https://arch.gh.wzhecnu.cn/ChatMesh/en/config/#https-connect) for additional HTTPS paths. Both nodes must be direct members. On the exit set `CHATMESH_HTTPS_PEERS` to the requesting member's full ID and `CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`. On the website set `CHATBILI_MESH_PEERS` to the exit name or ID. The website handles authorization, TLS, URLs, scheduling, verification and storage. The exit sees a hostname and encrypted traffic only. Existing playback permissions apply. On redirects, an exit can try other approved mirrors of the same stream. Failed ranges fall back to the website host.
 
 ### Leisure Candidate Lists CLI
 

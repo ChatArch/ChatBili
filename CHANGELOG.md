@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.15 - 2026-12-31
+
+### Fixed
+
+- When a media CDN redirects an extra connection, try approved mirrors from the same authorized stream before falling back to a local request. Arbitrary redirect locations are never passed to ChatMesh.
+
 ## 0.0.14 - 2026-12-31
 
 ### Added
