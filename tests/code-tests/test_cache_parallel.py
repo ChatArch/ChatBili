@@ -165,3 +165,28 @@ def test_site_limit_applies_across_independent_claimers(store, tmp_path):
         assert other.next_cache()["user"] == "b"
     finally:
         other.close()
+
+
+def test_limit_change_applies_to_waiting_jobs_only(store, tmp_path):
+    for page in range(1, 7):
+        store.request_cache("alice", "v", page)
+    assert [store.next_cache()["page"] for _ in range(2)] == [1, 2]
+    assert store.next_cache() is None
+    store.set_cache_concurrency("alice", 5)
+    assert [store.next_cache()["page"] for _ in range(3)] == [3, 4, 5]
+    assert store.next_cache() is None
+    store.set_cache_concurrency("alice", 1)
+    assert sum(row["status"] == "running" for row in store.caches("alice")) == 5
+    for page in range(1, 5):
+        store.finish_cache("v", page, status="ready")
+        assert store.next_cache() is None
+    store.request_cache("bob", "another", 1)
+    assert store.next_cache()["user"] == "bob"
+    store.finish_cache("v", 5, status="ready")
+    assert store.next_cache()["page"] == 6
+    reopened = Store(tmp_path / "cache.db")
+    try:
+        assert reopened.cache_concurrency("alice") == 1
+        assert reopened.cache_concurrency("bob") == 2
+    finally:
+        reopened.close()
