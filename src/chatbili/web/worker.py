@@ -17,7 +17,7 @@ from chatbili.coupons import CouponError, check_coupon
 from chatbili.download import download_video
 from chatbili.info import BiliBlockedError, BiliInfoError, fetch_upload_page
 from chatbili.web.events import send
-from chatbili.web.store import Store
+from chatbili.web.store import MAX_CACHE_WORKERS, Store
 
 log = logging.getLogger("chatbili.web")
 REFRESH_EVERY = 3 * 3600
@@ -72,7 +72,7 @@ class Worker:
                 cache_workers = int(os.getenv("CHATBILI_CACHE_WORKERS", "2"))
             except ValueError:
                 cache_workers = 2
-        self.cache_workers = max(1, min(4, cache_workers))
+        self.cache_workers = max(1, min(MAX_CACHE_WORKERS, cache_workers))
         if mesh_peers is None:
             mesh_peers = tuple(os.getenv("CHATBILI_MESH_PEERS", "").split(","))
         self.mesh_peers = tuple(dict.fromkeys(p.strip() for p in mesh_peers if p.strip()))
@@ -92,7 +92,8 @@ class Worker:
         for bvid, page in self.store.requeue_running():
             self.remove_files(bvid, page)
         self.refresh(self.store.due_uploaders(REFRESH_EVERY, RETRY_AFTER))
-        for index in range(self.cache_workers):
+        # Idle slots sleep until the queue or a user preference changes.
+        for index in range(MAX_CACHE_WORKERS):
             threading.Thread(target=self._download_loop, daemon=True, name=f"cache-{index + 1}").start()
         for target in (self._refresh_loop, self._coupon_loop):
             threading.Thread(target=target, daemon=True, name=target.__name__).start()
@@ -191,7 +192,7 @@ class Worker:
         while True:
             with self._download:
                 while not self._stop.is_set():
-                    job = self.store.next_cache()
+                    job = self.store.next_cache(self.cache_workers)
                     if job:
                         break
                     self._download.wait()

@@ -18,7 +18,7 @@ def store(tmp_path):
     db.close()
 
 
-@pytest.mark.parametrize("value,expected", [("0", 1), ("3", 3), ("5", 4), ("invalid", 2)])
+@pytest.mark.parametrize("value,expected", [("0", 1), ("3", 3), ("5", 5), ("6", 5), ("invalid", 2)])
 def test_worker_limit_and_peer_defaults(store, tmp_path, monkeypatch, value, expected):
     monkeypatch.setenv("CHATBILI_CACHE_WORKERS", value)
     monkeypatch.delenv("CHATBILI_MESH_PEERS", raising=False)
@@ -37,11 +37,11 @@ def test_two_downloads_per_wake_and_no_duplicate_for_shared_claim(store, tmp_pat
     run = worker._download_loop
     claim = store.next_cache
 
-    def next_cache():
-        job = claim()
+    def next_cache(default):
+        job = claim(default)
         if job is None:
             waiting.add(threading.current_thread())
-            if len(waiting) == 2:
+            if len(waiting) == 5:
                 idle.set()
         return job
 
@@ -75,7 +75,7 @@ def test_two_downloads_per_wake_and_no_duplicate_for_shared_claim(store, tmp_pat
             store.request_cache("alice", "video", page)
         assert not store.request_cache("bob", "video", 1)
         worker.wake()
-        assert ready.wait(2) and len(threads) == 2
+        assert ready.wait(2) and len(threads) == 5
         assert {r["page"]: r["status"] for r in store.caches("alice")} == {
             1: "running", 2: "running", 3: "queued"}
         assert calls == {1: tmp_path / "bob", 2: tmp_path / "alice"}
@@ -148,3 +148,45 @@ def test_dns_retries_are_bounded_and_urls_private(store, tmp_path, monkeypatch, 
     row = store.user_cache("a", "v", 1)
     assert row["status"] == "failed" and len(calls) == count
     assert "secret" not in row["error"] + caplog.text
+
+
+def test_site_limit_applies_across_independent_claimers(store, tmp_path):
+    other = Store(tmp_path / "cache.db")
+    try:
+        for user in ("a", "b"):
+            store.set_cache_concurrency(user, 5)
+            for page in range(1, 6):
+                store.request_cache(user, user, page)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = list(pool.map(lambda db: db.next_cache(), (store, other) * 5))
+        assert len([job for job in jobs if job]) == 5
+        assert other.next_cache() is None
+        store.finish_cache("a", 1, status="ready")
+        assert other.next_cache()["user"] == "b"
+    finally:
+        other.close()
+
+
+def test_limit_change_applies_to_waiting_jobs_only(store, tmp_path):
+    for page in range(1, 7):
+        store.request_cache("alice", "v", page)
+    assert [store.next_cache()["page"] for _ in range(2)] == [1, 2]
+    assert store.next_cache() is None
+    store.set_cache_concurrency("alice", 5)
+    assert [store.next_cache()["page"] for _ in range(3)] == [3, 4, 5]
+    assert store.next_cache() is None
+    store.set_cache_concurrency("alice", 1)
+    assert sum(row["status"] == "running" for row in store.caches("alice")) == 5
+    for page in range(1, 5):
+        store.finish_cache("v", page, status="ready")
+        assert store.next_cache() is None
+    store.request_cache("bob", "another", 1)
+    assert store.next_cache()["user"] == "bob"
+    store.finish_cache("v", 5, status="ready")
+    assert store.next_cache()["page"] == 6
+    reopened = Store(tmp_path / "cache.db")
+    try:
+        assert reopened.cache_concurrency("alice") == 1
+        assert reopened.cache_concurrency("bob") == 2
+    finally:
+        reopened.close()

@@ -526,3 +526,19 @@ def test_bangumi_video_can_be_added_viewed_and_cached(app, monkeypatch):
     assert detail["title"] == "《罗小黑战记》第1话 喵"
     assert detail["parts"][0]["ep_id"] == 32374
     assert a.post("/api/cache/ep32374/1").status_code == 200
+
+
+def test_cache_limit_is_personal_validated_and_wakes_queue(app, monkeypatch):
+    a, b = client(app, "a"), client(app, "b")
+    url = "/api/cache/concurrency"
+    wakes = []
+    monkeypatch.setattr(app.state.worker, "wake", lambda: wakes.append(True))
+    assert a.get("/api/cache").json()["concurrency"] == 2
+    assert TestClient(app, headers={"x-user": "a"}).put(url, json={"concurrency": 5}).status_code == 403
+    for invalid in (0, 6, True, 2.5, "5", None):
+        assert a.put(url, json={"concurrency": invalid}).status_code == 422
+    assert not wakes
+    assert a.put(url, json={"concurrency": 5}).json() == {"concurrency": 5}
+    assert wakes == [True]
+    assert a.get("/api/cache").json()["concurrency"] == 5
+    assert b.get("/api/cache").json()["concurrency"] == 2

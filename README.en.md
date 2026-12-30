@@ -81,7 +81,7 @@ Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pa
 
 ### Parallel caching
 
-The website processes two episodes concurrently by default. Its cache view shows sampled rates for active tasks and the amount of media delivered by ChatMesh on completed entries.
+Choose 1–5 concurrent episodes on the Cache page (default 2). Each account keeps its own preference. Raising the limit wakes queued tasks immediately. Lowering it lets active transfers finish. All users share a site-wide ceiling of five downloads. Its cache view shows sampled rates for active tasks and the amount of media delivered by ChatMesh on completed entries.
 
 Optionally use [ChatMesh 0.3.0 or later](https://arch.gh.wzhecnu.cn/ChatMesh/en/config/#https-connect) for additional HTTPS paths. Both nodes must be direct members. On the exit set `CHATMESH_HTTPS_PEERS` to the requesting member's full ID and `CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`. On the website set `CHATBILI_MESH_PEERS` to the exit name or ID. The website handles authorization, TLS, URLs, scheduling, verification and storage. The exit sees a hostname and encrypted traffic only. Existing playback permissions apply. On redirects, an exit can try other approved mirrors of the same stream. Failed ranges fall back to the website host.
 
@@ -97,7 +97,7 @@ chatbili leisure delete 20261224-lunch                        # Delete temporary
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `CHATBILI_CACHE_WORKERS` | Concurrent episodes, 1–4 | `2` |
+| `CHATBILI_CACHE_WORKERS` | Default concurrent episodes for users without a preference, 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | Comma-separated names or IDs of up to two additional direct exits with up to three connections per exit | Empty |
 | `CHATBILI_HOME` | Database, cache, drafts, and accounts | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks (supports comma-separated origins) | `http://127.0.0.1:18097` |
