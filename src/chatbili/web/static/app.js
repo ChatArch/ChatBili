@@ -1188,7 +1188,7 @@ async function cachePage(id) {
     if (!sameRoute(id)) return false;
     const names = { queued: '排队中', running: '正在缓存', ready: '已缓存', failed: '失败' };
     main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, '缓存'), el('span', { class: 'muted' }, `已用 ${bytes(data.used)}，共 ${bytes(data.quota)}（含预览稿）`)),
-      data.items.length ? el('div', { class: 'list' }, data.items.map(row => el('div', { class: 'item' },
+      data.items.length ? el('div', { class: 'list cache-list' }, data.items.map(row => el('div', { class: 'item' },
         el('a', { class: 'cover', href: watchLink(row.bvid, row.page), tabindex: '-1', 'aria-hidden': 'true' }, image(row.cover)),
         el('div', { class: 'grow' }, el('a', { class: 'title', href: watchLink(row.bvid, row.page) }, row.title), el('div', { class: 'muted' }, `${row.owner_name} · 第 ${row.page} 集 · ${names[row.status]}${row.size ? ` · ${bytes(row.size)}` : ''}${transfer(row)}`), row.error && el('div', { class: 'error' }, row.error)),
         row.status === 'ready' && el('a', { class: 'button', href: `/media/${row.bvid}/${row.page}/video?download=true` }, '下载'),
