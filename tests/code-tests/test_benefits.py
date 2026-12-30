@@ -101,9 +101,13 @@ def test_quote_requires_personal_login_csrf_and_valid_amount(app, monkeypatch, t
     assert a.post(path, json=data).status_code == 409
     assert a.post(path, json=dict(data, amount=True)).status_code == 422
 
+    personal = user_cookie_path("a", tmp_path / "tokens")
+    personal.parent.mkdir(parents=True, exist_ok=True)
+    personal.touch()
+
     def quote(cookie, *, expected_mid, amount):
         assert cookie == user_cookie_path("a", tmp_path / "tokens")
-        return {"mid": expected_mid, "amount": amount, "batteries": 50, "balance": "5"}
+        return {"mid": expected_mid, "amount": amount, "batteries": 50, "balance": "5", "battery_balance": 0}
 
     monkeypatch.setattr(benefits, "battery_quote", quote)
     assert a.post(path, json=data).json()["batteries"] == 50
@@ -122,3 +126,124 @@ def test_logout_during_enable_cannot_restore_old_plan(app, monkeypatch, tmp_path
     monkeypatch.setattr(benefits, "check_coupon", during_check)
     assert a.put("/api/bili-coupon/auto", json={"mid": 42}).status_code == 409
     assert app.state.store.coupon_plan("a") is None
+
+
+@pytest.fixture
+def offers(monkeypatch, tmp_path):
+    path = user_cookie_path("a", tmp_path / "tokens")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    calls = []
+
+    def quote(cookie, *, expected_mid, amount):
+        return {"mid": expected_mid, "amount": amount, "batteries": 10 * amount,
+                "balance": "5", "battery_balance": 0}
+
+    def submit(cookie, *, quote, still_valid):
+        assert still_valid()
+        calls.append(quote)
+        return {**quote, "state": "verified", "balance": "4", "battery_balance": 10}
+
+    monkeypatch.setattr(benefits, "battery_quote", quote)
+    monkeypatch.setattr(benefits, "exchange_battery", submit)
+    return calls
+
+
+QUOTE = "/api/bili-coupon/battery/quote"
+EXCHANGE = "/api/bili-coupon/battery/exchange"
+
+
+def confirmation(a):
+    data = {"mid": 42, "amount": 1}
+    offered = a.post(QUOTE, json=data)
+    assert offered.status_code == 200 and "no-store" in offered.headers["cache-control"]
+    return {**data, "quote_id": offered.json()["quote_id"], "agreed": True}
+
+
+def test_exchange_requires_owner_consent_and_one_use_quote(app, offers):
+    a, b = client(app), client(app, "b")
+    old = confirmation(a)
+    body = confirmation(a)
+    assert TestClient(app, headers={"x-user": "a"}).post(EXCHANGE, json=body).status_code == 403
+    assert a.post(EXCHANGE, json=old).status_code == 409
+    assert b.post(EXCHANGE, json=body).status_code == 409
+    for wrong in ({"mid": 43}, {"amount": 2}, {"agreed": False}, {"agreed": 1}, {"quote_id": ""}):
+        assert a.post(EXCHANGE, json={**body, **wrong}).status_code in (400, 409, 422)
+    assert not offers
+    result = a.post(EXCHANGE, json=body)
+    assert result.json()["state"] == "verified" and result.json()["battery_balance"] == 10
+    assert a.post(EXCHANGE, json=body).status_code == 409
+    assert len(offers) == 1 and offers[0]["amount"] == 1
+
+
+def test_expired_and_logged_out_quotes(app, offers, monkeypatch):
+    import time
+
+    a = client(app)
+    request = confirmation(a)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 121)
+    assert a.post(EXCHANGE, json=request).status_code == 409
+    request = confirmation(a)
+    a.delete("/api/bili-auth")
+    assert a.post(EXCHANGE, json=request).status_code == 409
+    assert not offers
+
+
+def test_conflicting_requests_and_ambiguous_result_block_replay(app, offers, monkeypatch):
+    a = client(app)
+    data = confirmation(a)
+
+    def submit(cookie, *, quote, still_valid):
+        assert still_valid()
+        assert a.post(EXCHANGE, json=data).status_code == 409
+        assert a.post(QUOTE, json={"mid": 42, "amount": 1}).status_code == 409
+        return {"state": "unverified", "message": "核对余额"}
+
+    monkeypatch.setattr(benefits, "exchange_battery", submit)
+    assert a.post(EXCHANGE, json=data).json()["state"] == "unverified"
+    assert a.post(EXCHANGE, json=data).status_code == 409
+    assert a.post(QUOTE, json={"mid": 42, "amount": 1}).status_code == 409
+
+
+def test_live_balance_uses_personal_session_only(app, monkeypatch, tmp_path):
+    path = "/api/bili-coupon/battery/balance?mid=42"
+    assert TestClient(app).get(path).status_code == 401
+    a = client(app)
+    assert a.get(path).status_code == 409
+
+    def balance(cookie, *, expected_mid):
+        assert cookie == user_cookie_path("a", tmp_path / "tokens")
+        assert expected_mid == 42
+        return 10
+
+    monkeypatch.setattr(benefits, "battery_balance", balance)
+    response = a.get(path)
+    assert response.json() == {"battery_balance": 10}
+    assert "no-store" in response.headers["cache-control"]
+
+
+def test_replacing_qr_file_invalidates_quote_before_and_during_exchange(app, offers, monkeypatch, tmp_path):
+    a = client(app)
+    path = user_cookie_path("a", tmp_path / "tokens")
+
+    def replace_session():
+        new = path.with_suffix(".new")
+        new.touch()
+        new.replace(path)
+
+    body = confirmation(a)
+    replace_session()
+    assert a.post(EXCHANGE, json=body).status_code == 409
+    assert not offers
+
+    def submit(cookie, *, quote, still_valid):
+        assert still_valid()
+        replace_session()
+        assert not still_valid()
+        raise CouponError("登录已变更")
+
+    monkeypatch.setattr(benefits, "exchange_battery", submit)
+    response = a.post(EXCHANGE, json=confirmation(a))
+    assert response.status_code == 409
+    assert response.json()["detail"].startswith("本次未提交。")

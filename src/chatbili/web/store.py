@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS follows (
 CREATE TABLE IF NOT EXISTS coupon_plans (
   user TEXT PRIMARY KEY, mid INTEGER NOT NULL, next_check INTEGER NOT NULL DEFAULT 0,
   checked INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', busy_until REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS battery_quotes (
+  mid INTEGER PRIMARY KEY, user TEXT NOT NULL, quote_id TEXT NOT NULL, amount INTEGER NOT NULL,
+  balance TEXT NOT NULL, battery_balance INTEGER NOT NULL, expires REAL NOT NULL, busy_until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS progress (
   user TEXT, bvid TEXT, page INTEGER, position REAL, done INTEGER, updated REAL,
   PRIMARY KEY (user, bvid, page));
@@ -139,6 +142,45 @@ class Store:
                 "UPDATE coupon_plans SET checked=?, result=?, next_check=?, busy_until=0 "
                 "WHERE user=? AND mid=? AND busy_until=?",
                 (int(time.time()), result, next_check, user, mid, reservation))
+
+    # A price is valid once, for one website user and one Bilibili account.
+    def offer_battery(self, user: str, key: str, quote: dict) -> bool:
+        now = time.time()
+        with self._write() as db:
+            db.execute("DELETE FROM battery_quotes WHERE expires<=? AND busy_until<=?", (now, now))
+            row = db.execute(
+                "INSERT INTO battery_quotes VALUES(?,?,?,?,?,?,?,0) ON CONFLICT(mid) DO UPDATE SET "
+                "user=excluded.user, quote_id=excluded.quote_id, amount=excluded.amount, "
+                "balance=excluded.balance, battery_balance=excluded.battery_balance, "
+                "expires=excluded.expires, busy_until=0 WHERE busy_until<=?",
+                (quote["mid"], user, key, quote["amount"], quote["balance"], quote["battery_balance"],
+                 now + 120, now))
+            return bool(row.rowcount)
+
+    def reserve_battery(self, user: str, mid: int, amount: int, key: str) -> dict | None:
+        now = time.time()
+        with self._write() as db:
+            row = db.execute(
+                "UPDATE battery_quotes SET busy_until=? WHERE mid=? AND user=? AND amount=? AND quote_id=? "
+                "AND expires>? AND busy_until=0", (now + 300, mid, user, amount, key, now))
+            if not row.rowcount:
+                return None
+            return dict(db.execute(
+                "SELECT mid, amount, amount*10 AS batteries, balance, battery_balance "
+                "FROM battery_quotes WHERE mid=?", (mid,)).fetchone())
+
+    def battery_active(self, user: str, key: str) -> bool:
+        now = time.time()
+        return bool(self._one("SELECT 1 FROM battery_quotes WHERE user=? AND quote_id=? "
+                              "AND expires>? AND busy_until>?", user, key, now, now))
+
+    def discard_battery(self, user: str, key: str | None = None) -> None:
+        with self._write() as db:
+            if key is None:
+                # Invalidate confirmations after logout or re-login. Preserve a pending order's hold.
+                db.execute("UPDATE battery_quotes SET expires=0 WHERE user=?", (user,))
+            else:
+                db.execute("DELETE FROM battery_quotes WHERE user=? AND quote_id=?", (user, key))
 
     # videos -------------------------------------------------------------
     def put_video(self, info: VideoInfo, *, hydrated: bool = True) -> None:

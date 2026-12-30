@@ -139,3 +139,17 @@ def test_disabled_during_status_read_does_not_claim(http, tmp_path):
     with pytest.raises(CouponError, match="计划已变更"):
         check_coupon(cookies(tmp_path / "a"), expected_mid=42, claim=True, still_enabled=lambda: False)
     assert [r.full_url for r in requests] == [NAV, BAG]
+
+
+def test_live_exchange_form_has_both_csrf_fields(http, tmp_path):
+    from chatbili.coupons import _Session
+    replies, requests = http
+    replies.append({"code": 0})
+    _Session(cookies(tmp_path / "a")).request(
+        "https://api.live.bilibili.com/xlive/revenue/v1/order/createOrder", {"goods_num": 1},
+        origin="https://link.bilibili.com")
+    assert len(requests) == 1
+    req = requests[0]
+    assert req.get_header("Origin") == "https://link.bilibili.com"
+    assert parse_qs(req.data.decode()) == {
+        "csrf_token": ["alice+secret"], "csrf": ["alice+secret"], "goods_num": ["1"]}
