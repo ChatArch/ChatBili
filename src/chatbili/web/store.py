@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS uploaders (
   total INTEGER, next_page INTEGER DEFAULT 2, complete INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS follows (
   user TEXT, uploader INTEGER, mine INTEGER DEFAULT 0, added REAL, PRIMARY KEY (user, uploader));
+CREATE TABLE IF NOT EXISTS coupon_plans (
+  user TEXT PRIMARY KEY, mid INTEGER NOT NULL, next_check INTEGER NOT NULL DEFAULT 0,
+  checked INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', busy_until REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS progress (
   user TEXT, bvid TEXT, page INTEGER, position REAL, done INTEGER, updated REAL,
   PRIMARY KEY (user, bvid, page));
@@ -99,6 +102,43 @@ class Store:
 
     def _one(self, sql: str, *args) -> dict | None:
         return next(iter(self._all(sql, *args)), None)
+
+    # Opt-in B coin coupon checks ---------------------------------------
+    def coupon_plan(self, user: str) -> dict | None:
+        return self._one("SELECT mid, next_check, checked, result FROM coupon_plans WHERE user=?", user)
+
+    def set_coupon_plan(self, user: str, mid: int | None) -> None:
+        with self._write() as db:
+            if mid is None:
+                db.execute("DELETE FROM coupon_plans WHERE user=?", (user,))
+            else:
+                db.execute("INSERT OR REPLACE INTO coupon_plans(user, mid) VALUES (?, ?)", (user, mid))
+
+    def due_coupon_plans(self) -> list[dict]:
+        now = time.time()
+        return self._all("SELECT user, mid FROM coupon_plans WHERE next_check<=? AND busy_until<=?", now, now)
+
+    def reserve_coupon_check(self, user: str, mid: int, *, scheduled: bool) -> float | None:
+        """Recheck consent and claim the row atomically. A crashed check expires in five minutes."""
+        now = time.time()
+        until = now + 300
+        with self._write() as db:
+            updated = db.execute(
+                "UPDATE coupon_plans SET busy_until=? WHERE user=? AND mid=? AND busy_until<=? "
+                "AND (? OR next_check<=?)", (until, user, mid, now, not scheduled, now))
+            return until if updated.rowcount else None
+
+    def coupon_check_active(self, user: str, mid: int, reservation: float) -> bool:
+        return self._one("SELECT 1 FROM coupon_plans WHERE user=? AND mid=? AND busy_until=? AND busy_until>?",
+                         user, mid, reservation, time.time()) is not None
+
+    def finish_coupon_check(self, user: str, mid: int, reservation: float, result: str, next_check: int) -> None:
+        # A disabled or replaced plan must not be restored by an in-flight check.
+        with self._write() as db:
+            db.execute(
+                "UPDATE coupon_plans SET checked=?, result=?, next_check=?, busy_until=0 "
+                "WHERE user=? AND mid=? AND busy_until=?",
+                (int(time.time()), result, next_check, user, mid, reservation))
 
     # videos -------------------------------------------------------------
     def put_video(self, info: VideoInfo, *, hydrated: bool = True) -> None:

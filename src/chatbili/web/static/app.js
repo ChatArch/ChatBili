@@ -494,9 +494,87 @@ async function newsPage(id) {
 }
 
 // ---------- my space ----------
-function biliAuthSection(onChanged) {
+function batterySection(data) {
+  const limit = Math.floor(Number(data.balance));
+  const input = el('input', { type: 'number', min: 1, max: limit, step: 1, required: true, inputmode: 'numeric',
+    value: Math.min(limit, 5), 'aria-label': '使用 B 币券金额' });
+  const result = el('div', { class: 'muted', 'aria-live': 'polite' });
+  const preview = el('button', { type: 'submit' }, '预估电池数量');
+  const row = el('div', { class: 'row' }, el('strong', {}, '直播电池'));
+  if (!(limit >= 1)) {
+    return el('div', { class: 'battery' }, row,
+      el('span', { class: 'muted' }, data.balance == null ? '暂时无法确认券余额。' : '兑换至少需要 1 B 币券。'));
+  }
+  row.append(el('label', { class: 'row' }, '使用', input, 'B 币券'), preview);
+  input.oninput = () => result.replaceChildren();
+  return form(el('form', { class: 'battery' }, row, result), async () => {
+    input.disabled = true;
+    result.textContent = '正在核对券余额和 B 站报价…';
+    try {
+      const quote = await api('/api/bili-coupon/battery/quote', 'POST', { mid: data.mid, amount: input.valueAsNumber });
+      result.textContent = `${quote.amount} B 币券预计可换 ${quote.batteries} 电池。仅查询报价，未扣款。`;
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      input.disabled = false;
+    }
+  });
+}
+function couponSection(account, autoEnabled) {
+  const box = el('div', { class: 'panel coupon-panel', 'aria-live': 'polite' }, '正在查询 B 币券…');
+  const section = el('section', { id: 'bili-coupon' },
+    el('div', { class: 'head' }, el('h2', {}, '大会员 B 币券'),
+      el('a', { class: 'link', href: 'https://account.bilibili.com/account/big/myPackage',
+        target: '_blank', rel: 'noopener noreferrer' }, 'B 站卡券包 ↗')), box);
+  const stamp = t => new Date(t * 1000).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  const disable = () => action('关闭自动领取', async () => {
+    await api('/api/bili-coupon/auto', 'DELETE');
+    autoEnabled = false;
+    toast('已关闭后台自动领取');
+    await load();
+  }, 'plain');
+  const load = async (op = '') => {
+    if (!account?.mid) {
+      section.hidden = !autoEnabled;
+      box.replaceChildren(el('div', { class: 'row' }, '自动领取需要有效的 B 站登录，请重新扫码。', disable()));
+      return;
+    }
+    box.replaceChildren(el('span', { class: 'muted' }, op ? '正在查领本期 B 币券…' : '正在查询 B 币券…'));
+    try {
+      const data = op ? await api('/api/bili-coupon/' + op, op === 'auto' ? 'PUT' : 'POST', { mid: account.mid })
+        : await api('/api/bili-coupon?mid=' + account.mid);
+      autoEnabled = Boolean(data.plan);
+      const labels = { received: '本期已领', claimed: '领取成功', available: '本期可领', unavailable: '暂不可领' };
+      const dates = [];
+      if (Number(data.balance) > 0 && data.expires_at) dates.push('本期券到期 ' + stamp(data.expires_at));
+      if (data.next_at) dates.push('下次可领 ' + stamp(data.next_at));
+      const summary = el('div', { class: 'row' },
+        el('span', { class: 'muted' }, '券余额'), el('strong', { class: 'coupon-amount' }, data.balance ?? '—'),
+        el('span', { class: 'pill' }, labels[data.state]),
+        action('刷新', () => load(), 'plain'),
+        data.state === 'available' && action('领取本期', () => load('claim'), 'primary'));
+      const plan = el('div', { class: 'row' },
+        el('strong', {}, '后台自动领取' + (autoEnabled ? '已开启' : '未开启')),
+        autoEnabled ? disable() : data.annual && action('开启并查领', () => load('auto')),
+        el('span', { class: 'muted' }, data.annual ? '按 B 站领取周期检查，只领券。' : '领取需有效的年度大会员。'));
+      box.replaceChildren(summary);
+      if (dates.length) box.append(el('div', { class: 'muted' }, dates.join('　·　') + '（北京时间）'));
+      box.append(plan, batterySection(data));
+      if (data.plan?.result === 'error') box.append(el('span', { class: 'error' }, '上次后台检查未成功，将稍后重试。'));
+    } catch (err) {
+      box.replaceChildren(el('div', { class: 'row' }, el('span', { class: 'error' }, err.message),
+        action('刷新', () => load()), (autoEnabled || op === 'auto') && disable()));
+    }
+  };
+  load();
+  return section;
+}
+function biliAuthSection(onChanged, autoEnabled) {
   const statusBox = el('div', { class: 'muted' }, '正在检查 B 站登录态…');
   const qrBox = el('div', { class: 'qr-wrap', hidden: true });
+  const benefits = el('div');
   let stopPoll = () => {};
 
   const stop = () => { stopPoll(); stopPoll = () => {}; };
@@ -537,7 +615,6 @@ function biliAuthSection(onChanged) {
             qrBox.hidden = true;
             qrBox.replaceChildren();
             toast(res.account && res.account.uname ? `已登录 B 站：${res.account.uname}` : '已登录 B 站');
-            await loadStatus();
             if (onChanged) await onChanged();
             return;
           }
@@ -562,6 +639,7 @@ function biliAuthSection(onChanged) {
   const loadStatus = async () => {
     try {
       const st = await api('/api/bili-auth/status');
+      benefits.replaceChildren(couponSection(st.logged_in ? st : null, autoEnabled));
       if (st.logged_in) {
         statusBox.replaceChildren(el('div', { class: 'row' },
           el('strong', {}, st.uname || (st.mid ? `UID ${st.mid}` : '已登录')),
@@ -571,7 +649,6 @@ function biliAuthSection(onChanged) {
           action('退出 B 站', async () => {
             await api('/api/bili-auth', 'DELETE');
             toast('已退出 B 站登录');
-            await loadStatus();
             if (onChanged) await onChanged();
           }, 'plain danger')));
       } else {
@@ -585,15 +662,15 @@ function biliAuthSection(onChanged) {
   };
   loadStatus();
 
-  return el('section', {},
+  return [el('section', {},
     el('div', { class: 'head' }, el('h2', {}, 'B 站扫码登录')),
-    el('div', { class: 'panel' }, statusBox, qrBox));
+    el('div', { class: 'panel' }, statusBox, qrBox)), benefits];
 }
-function spaceSettings(data, show) {
+function spaceSettings(data, show, auth) {
   const name = el('input', { type: 'text', 'aria-label': '昵称', maxlength: 40, required: true }); name.value = me.display_name || '';
   const uid = el('input', { type: 'text', 'aria-label': 'B 站 UID', placeholder: 'UID 或空间链接（space.bilibili.com/…）', required: true });
   return [
-    biliAuthSection(() => show(true)),
+    ...auth,
     el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的 B 站账号')), el('p', { class: 'muted' }, '扫码登录后会自动绑定当前账号；也可以手动添加 UID 展示公开投稿。'),
       form(el('form', { class: 'inline' }, uid, el('button', { class: 'primary' }, '绑定')), async () => { await api('/api/follows', 'POST', { uploader: uid.value, mine: true }); await show(); toast('已绑定，正在读取投稿'); poll(() => show(true), 3000); }),
       data.accounts.length ? el('div', { class: 'list' }, data.accounts.map(a => el('div', { class: 'item' },
@@ -611,10 +688,14 @@ const draftCard = row => el('article', { class: 'card' }, el('a', { class: 'cove
 async function spacePage(id, tabName) {
   const tab = SPACE_TABS.some(([key]) => key === tabName) ? tabName : 'uploads';
   document.title = '我的主页 - ChatBili';
+  let authPanel;
   const show = async quiet => {
     const data = await api('/api/me');
     if (!sameRoute(id)) return false;
-    if (tab === 'settings' && quiet && (main.querySelector('.qr-wrap:not([hidden])') || (main.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))) return true;
+    if (tab === 'settings' && quiet && (main.querySelector('.qr-wrap:not([hidden]), .coupon-panel .battery:focus-within') || (main.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'))) return true;
+    if (tab === 'settings' && (!quiet || !authPanel)) {
+      authPanel = biliAuthSection(() => show(false), data.coupon_auto);
+    }
     const busy = data.accounts.some(a => a.refreshing);
     const stat = (label, value, href) => el('a', { href }, el('strong', {}, value), el('span', { class: 'muted' }, label));
     const grid = (list, make, empty) => list.length ? el('div', { class: 'grid' }, list.map(make)) : el('div', { class: 'empty' }, empty);
@@ -629,7 +710,7 @@ async function spacePage(id, tabName) {
       },
       saved: () => [grid(data.saved, v => card(v, drop('saved', 'DELETE'), { label: '移出' }), watchFirst())],
       history: () => [grid(data.history, v => card(v, drop('history', 'DELETE'), { label: '移除', page: v.last_page, note: `${v.owner_name} · ${day(v.last_at)} 看过` }), '还没有观看记录。')],
-      settings: () => spaceSettings(data, show),
+      settings: () => spaceSettings(data, show, authPanel),
       dismissed: () => [grid(data.dismissed, v => card(v, drop('dismissed', 'DELETE'), { label: '恢复' }), '没有标为不感兴趣的视频。')],
     };
     const counts = { uploads: data.uploads.length + data.drafts.length, saved: data.saved.length, history: data.history.length, dismissed: data.dismissed.length };
