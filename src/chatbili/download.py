@@ -67,6 +67,7 @@ class DownloadedVideo:
     path: Path
     height: int | None = None
     danmaku_path: Path | None = None
+    mesh_bytes: int = 0
 
 
 def _host_matches(host: str | None, domain: str) -> bool:
@@ -222,11 +223,13 @@ def _download_with_native(
     cookies: str | Path | None,
     cookies_from_browser: str | None,
     threads: int,
+    mesh_peers: tuple[str, ...],
     on_progress: Callable[[int], None] | None,
 ) -> list[DownloadedVideo]:
     ffmpeg = find_ffmpeg()
     try:
         session = BiliSession(cookies_file=cookies, cookies_from_browser=cookies_from_browser)
+        session.mesh_peers = mesh_peers
         episodes = resolve_episodes(session, parsed.video_id, page=parsed.page)
         if not episodes:
             raise BiliDownloadError(f"No video or episode was found at {parsed.url}.")
@@ -242,6 +245,7 @@ def _download_with_native(
                     on_progress(_base + n)
 
                 ep_progress = report
+            session.range_bytes.clear()
             path, height, danmaku_path = download_episode_native(
                 session,
                 ep,
@@ -262,6 +266,7 @@ def _download_with_native(
                     path=path,
                     height=height,
                     danmaku_path=danmaku_path,
+                    mesh_bytes=sum(n for route, n in session.range_bytes.items() if route != "local"),
                 )
             )
         return results
@@ -325,6 +330,8 @@ def download_video(
     danmaku: bool = False,
     cookies_from_browser: str | None = None,
     cookies: str | Path | None = None,
+    use_default_cookies: bool = True,
+    mesh_peers: tuple[str, ...] = (),
     threads: int = DEFAULT_THREADS,
     engine: Literal["native", "yt-dlp"] = DEFAULT_ENGINE,
     on_progress: Callable[[int], None] | None = None,
@@ -337,6 +344,7 @@ def download_video(
 
     ``quality`` caps the resolution, for example 1080 or 720. ``threads`` controls parallel
     ranged HTTP chunks in the default ``native`` engine (inspired by Bili23-Downloader).
+    Optional ``mesh_peers`` provide additional HTTPS routes for native CDN ranges.
     Pass ``engine="yt-dlp"`` to use the legacy yt-dlp engine instead.
     """
     if page is not None and page < 1:
@@ -351,7 +359,7 @@ def download_video(
         parsed = VideoTarget(parsed.video_id, page)
     directory = Path(output_dir).expanduser().resolve()
     effective_cookies = cookies
-    if effective_cookies is None and cookies_from_browser is None:
+    if use_default_cookies and effective_cookies is None and cookies_from_browser is None:
         effective_cookies = resolve_default_cookie_file()
 
     if engine == "yt-dlp":
@@ -374,6 +382,7 @@ def download_video(
         cookies=effective_cookies,
         cookies_from_browser=cookies_from_browser,
         threads=threads,
+        mesh_peers=mesh_peers,
         on_progress=on_progress,
     )
 

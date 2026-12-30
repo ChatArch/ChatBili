@@ -79,6 +79,7 @@ class Store:
 
     def _migrate(self) -> None:
         migrations = (
+            ("caches", "mesh_bytes", "INTEGER NOT NULL DEFAULT 0"),
             ("videos", "hydrated", "INTEGER DEFAULT 1"),
             ("uploaders", "total", "INTEGER"),
             ("uploaders", "next_page", "INTEGER DEFAULT 2"),
@@ -415,10 +416,16 @@ class Store:
                 (bvid, page, time.time()))
             return True
 
-    def release_cache(self, user: str, bvid: str, page: int) -> bool:
-        """Drop one user's claim. Return True when the finished files are unused now."""
+    def release_cache(self, user: str, bvid: str, page: int, *, pending_only: bool = False) -> bool | None:
+        """Return True to delete files, False for a shared/running job, None for no change."""
         with self._write() as db:
-            db.execute("DELETE FROM cache_users WHERE user=? AND bvid=? AND page=?", (user, bvid, page))
+            # The queue may have finished this page since the batch cancellation snapshot.
+            dropped = db.execute(
+                "DELETE FROM cache_users WHERE user=? AND bvid=? AND page=? AND (? OR NOT EXISTS "
+                "(SELECT 1 FROM caches c WHERE c.bvid=cache_users.bvid AND c.page=cache_users.page "
+                "AND c.status='ready'))", (user, bvid, page, not pending_only))
+            if not dropped.rowcount:
+                return None
             return self._drop_if_unused(db, bvid, page)
 
     @staticmethod
@@ -431,7 +438,10 @@ class Store:
 
     def next_cache(self) -> dict | None:
         with self._write() as db:
-            row = db.execute("SELECT * FROM caches WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            # SQLite starts a transaction on the first write, not on SELECT. Claim
+            # before reading to keep separate DB connections from taking the same job.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM caches WHERE status='queued' ORDER BY created, rowid LIMIT 1").fetchone()
             if not row:
                 return None
             db.execute("UPDATE caches SET status='running' WHERE bvid=? AND page=?", (row["bvid"], row["page"]))
@@ -439,13 +449,20 @@ class Store:
                 "SELECT user FROM cache_users WHERE bvid=? AND page=? ORDER BY added DESC LIMIT 1",
                 (row["bvid"], row["page"]),
             ).fetchone()
-            item = dict(row)
-            item["user"] = req["user"] if req else None
-            return item
+            return {**row, "status": "running", "user": req["user"] if req else None}
 
-    def requeue_running(self) -> None:
+    def requeue_running(self) -> list[tuple[str, int]]:
+        """Recover interrupted jobs without resurrecting discarded claims."""
         with self._write() as db:
-            db.execute("UPDATE caches SET status='queued' WHERE status='running'")
+            db.execute("UPDATE caches SET status='queued',size=0 WHERE status='running'")
+            unused = db.execute(
+                "SELECT bvid,page FROM caches c WHERE status='queued' AND NOT EXISTS "
+                "(SELECT 1 FROM cache_users u WHERE u.bvid=c.bvid AND u.page=c.page)").fetchall()
+            db.executemany("DELETE FROM caches WHERE bvid=? AND page=?", unused)
+            return [(r["bvid"], r["page"]) for r in unused]
+
+    def cache_exists(self, bvid: str, page: int) -> bool:
+        return bool(self._one("SELECT 1 FROM caches WHERE bvid=? AND page=?", bvid, page))
 
     def cache_size(self, bvid: str, page: int, size: int) -> None:
         with self._write() as db:
@@ -453,11 +470,11 @@ class Store:
 
     def finish_cache(self, bvid: str, page: int, **values) -> bool:
         """Record the outcome. Return True when nobody wants the files any more."""
-        row = {"path": None, "danmaku": None, "size": 0, "height": None, "error": None, **values}
+        row = {"path": None, "danmaku": None, "size": 0, "mesh_bytes": 0, "height": None, "error": None, **values}
         with self._write() as db:
             db.execute(
                 "UPDATE caches SET status=:status,path=:path,danmaku=:danmaku,size=:size,height=:height,"
-                "error=:error WHERE bvid=:bvid AND page=:page", {**row, "bvid": bvid, "page": page})
+                "mesh_bytes=:mesh_bytes,error=:error WHERE bvid=:bvid AND page=:page", {**row, "bvid": bvid, "page": page})
             return self._drop_if_unused(db, bvid, page)
 
     def set_danmaku(self, bvid: str, page: int, path: str) -> None:

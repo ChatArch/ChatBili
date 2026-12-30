@@ -803,7 +803,7 @@ def _build_site_app(
 
     # server cache -----------------------------------------------------------------
     def cache_view(row: dict) -> dict:
-        view = {k: row.get(k) for k in ("bvid", "page", "status", "size", "height", "error", "title", "cover", "owner_name")}
+        view = {k: row.get(k) for k in ("bvid", "page", "status", "size", "mesh_bytes", "height", "error", "title", "cover", "owner_name")}
         view["has_danmaku"] = bool(row.get("danmaku"))
         return view
 
@@ -879,7 +879,10 @@ def _build_site_app(
         for row in store.caches(user, bvid):
             if pending_only and row["status"] == "ready":
                 continue
-            if store.release_cache(user, bvid, row["page"]):
+            unused = store.release_cache(user, bvid, row["page"], pending_only=pending_only)
+            if unused is None:
+                continue
+            if unused:
                 worker.remove_files(bvid, row["page"])
             removed += 1
         return {"ok": True, "removed": removed}

@@ -1039,10 +1039,12 @@ async function watchPage(id, bvid, pageText) {
         else { uncachedCnt++; if (st === 'failed') failedEligible++; }
       }
       const failedAll = video.caches.filter(c => c.status === 'failed').length;
-      const activeAll = video.caches.filter(c => c.status === 'queued' || c.status === 'running').length;
+      const running = video.caches.filter(c => c.status === 'running').length;
+      const queued = video.caches.filter(c => c.status === 'queued').length;
+      const activeAll = running + queued;
       headingText = `选集（${pool.length}）`;
       summaryText = activeAll > 0
-        ? `已缓 ${readyCnt}/${pool.length} · 进行中 ${activeAll}`
+        ? `已缓 ${readyCnt}/${pool.length} · 下载 ${running} · 排队 ${queued}`
         : failedAll > 0
           ? `已缓 ${readyCnt}/${pool.length} · 失败 ${failedAll}`
           : readyCnt > 0 ? `已缓 ${readyCnt}/${pool.length}` : '';
@@ -1169,6 +1171,18 @@ async function topicsPage(id) {
 
 // ---------- cache ----------
 async function cachePage(id) {
+  const samples = new Map();
+  const transfer = row => {
+    const key = `${row.bvid}/${row.page}`;
+    if (row.status !== 'running') {
+      samples.delete(key);
+      return row.mesh_bytes > 0 ? ` · ChatMesh 传输 ${bytes(row.mesh_bytes)}` : '';
+    }
+    const now = performance.now(), prev = samples.get(key);
+    samples.set(key, { time: now, size: row.size });
+    if (!prev || now - prev.time < 500 || row.size <= prev.size) return '';
+    return ` · ${((row.size - prev.size) * 1000 / (now - prev.time) / 1048576).toFixed(1)} MiB/s`;
+  };
   const show = async () => {
     const data = await api('/api/cache');
     if (!sameRoute(id)) return false;
@@ -1176,7 +1190,7 @@ async function cachePage(id) {
     main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, '缓存'), el('span', { class: 'muted' }, `已用 ${bytes(data.used)}，共 ${bytes(data.quota)}（含预览稿）`)),
       data.items.length ? el('div', { class: 'list' }, data.items.map(row => el('div', { class: 'item' },
         el('a', { class: 'cover', href: watchLink(row.bvid, row.page), tabindex: '-1', 'aria-hidden': 'true' }, image(row.cover)),
-        el('div', { class: 'grow' }, el('a', { class: 'title', href: watchLink(row.bvid, row.page) }, row.title), el('div', { class: 'muted' }, `${row.owner_name} · 第 ${row.page} 集 · ${names[row.status]}${row.size ? ` · ${bytes(row.size)}` : ''}`), row.error && el('div', { class: 'error' }, row.error)),
+        el('div', { class: 'grow' }, el('a', { class: 'title', href: watchLink(row.bvid, row.page) }, row.title), el('div', { class: 'muted' }, `${row.owner_name} · 第 ${row.page} 集 · ${names[row.status]}${row.size ? ` · ${bytes(row.size)}` : ''}${transfer(row)}`), row.error && el('div', { class: 'error' }, row.error)),
         row.status === 'ready' && el('a', { class: 'button', href: `/media/${row.bvid}/${row.page}/video?download=true` }, '下载'),
         action('删除', async () => { await api(`/api/cache/${row.bvid}/${row.page}`, 'DELETE'); await show(); }, 'plain danger')))) : el('div', { class: 'empty' }, '还没有缓存。播放视频时点“缓存到服务器”。'));
     return data.items.some(row => ['queued', 'running'].includes(row.status));
