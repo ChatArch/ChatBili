@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.12 - 2026-12-30
+
+### Added
+
+- Added annual VIP B-coin coupon status, manual claims and opt-in scheduled claims to the website. Each schedule is bound to the web user and the verified Bilibili UID. The worker reads the next period from Bilibili and never spends coupons.
+- Added a read-only Live battery quote for wallets funded entirely by coupons.
+
 ## 0.0.11 - 2026-12-27
 
 ### Added

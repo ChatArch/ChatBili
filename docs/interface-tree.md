@@ -32,6 +32,12 @@ chatbili.auth
 ├── clear_cookies(cookie_path) -> bool
 └── default_tokens_dir() / user_cookie_path(user_id, tokens_dir)
 
+chatbili.coupons
+└── check_coupon(path, *, expected_mid, claim=False, still_enabled=None) -> dict  # 仅查当前券，显式传入 claim=True 时尝试领取
+
+chatbili.battery
+└── battery_quote(path, *, expected_mid, amount) -> dict  # 查询直播电池报价
+
 chatbili.info
 ├── fetch_video(target, *, cookies=None) -> VideoInfo
 ├── fetch_bangumi_episode_season(ep_id, *, cookies=None) -> tuple[VideoInfo, int]

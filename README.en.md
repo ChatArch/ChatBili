@@ -70,6 +70,8 @@ chatbili serve
 - **Home**: continue watching, followed uploaders (with horizontal uploader tabs and grouped / mixed view switching), chosen videos, and your own uploads, filtered by topic, text, or unfinished videos.
 - **Leisure column**: manage temporary personal recommendation candidate lists with batch import (BV ids, URLs, Markdown tables, or catalog JSON), copyable BV badges, one-click pick (syncs to chosen videos) / dismiss screening, and JSON/text export.
 - **News**: new uploads from followed uploaders, with an unread count; they can also be recorded in ChatEvent.
+- **VIP B-coin coupons** in My space → Settings show the coupon balance, current expiry and next claim date. Claim once or opt in to background claims. The server checks the benefit period reported by Bilibili even when the browser is closed. Signing out of Bilibili or switching accounts clears the schedule.
+- **Live batteries** in the same panel let you check a whole coupon amount against a live quote. Insufficient coupons, mixed funds or an iOS deduction stop the check. A quote never places an order.
 - **My space**: official **Bilibili QR code login** (per-user `0600` cookie store to unlock VIP bangumi & high-bitrate caching and auto-bind your UID), your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
 - **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, danmaku sync, one-click season/multi-part batch caching (auto-skipping trailers, live progress, cancel queue, and retry failed), and on-demand "View full season" on single-episode bangumi pages.

@@ -28,6 +28,7 @@ Use this page to check which first-class capabilities `ChatBili` currently owns,
 | ChatEnv provider | Implemented | The template generates `config.py` and a `chatenv.configs` entry point. |
 | Video & bangumi download | Verified | `chatbili download` / `download_video()` / `chatbili.native`: default native multi-threaded ranged engine supporting UGC (BV/av) and Bangumi (ep/ss/md), part/episode selection, resolution cap, audio-only, danmaku XML, and cookies (`--engine yt-dlp` fallback). Courses are unsupported; login and membership limits are not bypassed. |
 | Website | Verified | `chatbili serve`: filtering, following, leisure candidate lists, official Bilibili QR login (per-user `0600` cookie store for VIP bangumi & high-bitrate caching), online playback, caching, danmaku, and drafts. Does not publish to Bilibili. |
+| VIP B-coin coupons | Implemented | View balance and dates, claim once, or opt in to scheduled claims per account in My space → Settings. |
 | Leisure list management | Verified | `chatbili leisure` / `chatbili.web.leisure`: batch BV/URL/Markdown/JSON import with duration filtering, export, and temporary list cleanup. |
 
 ## Out of Scope

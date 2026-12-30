@@ -1,4 +1,4 @@
-"""Background work: cache downloads and paginated uploader refreshes."""
+"""Background downloads, uploader refreshes and opt-in VIP coupon checks."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from chatbili.coupons import CouponError, check_coupon
 from chatbili.download import download_video
 from chatbili.info import BiliBlockedError, BiliInfoError, fetch_upload_page
 from chatbili.web.events import send
@@ -38,6 +39,11 @@ class Worker:
     ) -> None:
         self.store, self.cache_dir, self.event_command = store, cache_dir, event_command
         self.cookie_resolver = cookie_resolver
+        # Downloads may fall back to site cookies. Account actions must never do so.
+        self.coupon_resolver: Callable[[str], Path | None] | None = None
+        self.coupon_settings_lock = threading.Lock()
+        self.coupon_enabling: dict[str, object] = {}
+        self._checking_coupons: set[int] = set()
         self._stop = threading.Event()
         self._download = threading.Event()
         self._refresh = threading.Event()
@@ -49,7 +55,7 @@ class Worker:
         self.store.requeue_running()
         self._download.set()
         self.refresh(self.store.due_uploaders(REFRESH_EVERY, RETRY_AFTER))
-        for target in (self._download_loop, self._refresh_loop):
+        for target in (self._download_loop, self._refresh_loop, self._coupon_loop):
             threading.Thread(target=target, daemon=True, name=target.__name__).start()
 
     def stop(self) -> None:
@@ -59,6 +65,66 @@ class Worker:
 
     def wake(self) -> None:
         self._download.set()
+
+    # VIP coupons ----------------------------------------------------------
+    def check_coupon(self, user: str, mid: int, *, scheduled: bool = False) -> dict:
+        """Check and claim for one verified account. Manual use does not imply opt-in."""
+        with self._lock:
+            if mid in self._checking_coupons:
+                raise CouponError("正在检查 B 币券，请稍后再试。")
+            self._checking_coupons.add(mid)
+        reservation = None
+        result = "error"
+        retry = int(time.time()) + 6 * 3600
+        try:
+            reservation = self.store.reserve_coupon_check(user, mid, scheduled=scheduled)
+            if reservation is None:
+                if scheduled:  # disabled, rebound, busy or already checked since the sweep
+                    return {}
+                if (self.store.coupon_plan(user) or {}).get("mid") == mid:
+                    raise CouponError("正在检查 B 币券，请稍后再试。")
+            path = self.coupon_resolver(user) if self.coupon_resolver else None
+            if path is None:
+                raise CouponError("请先扫码登录本人 B 站账号。")
+            if reservation is not None:
+                status = check_coupon(path, expected_mid=mid, claim=True,
+                                      still_enabled=lambda: self.store.coupon_check_active(user, mid, reservation))
+            else:
+                status = check_coupon(path, expected_mid=mid, claim=True)
+            state = status["state"]
+            if status["mid"] != mid or state not in ("claimed", "received", "available", "unavailable"):
+                raise CouponError("无法确认 B 币券状态。")
+            now = int(time.time())
+            next_at = status.get("next_at") or 0
+            if state in ("claimed", "received") and now < next_at <= now + 32 * 86400:
+                retry = int(next_at) + 300
+            elif state != "available":
+                retry = now + 86400
+            result = state
+            return status
+        except CouponError:
+            raise
+        except Exception:
+            raise CouponError("B 币券检查失败，请稍后再试。") from None
+        finally:
+            with self._lock:
+                self._checking_coupons.discard(mid)
+            if reservation is not None:
+                self.store.finish_coupon_check(user, mid, reservation, result, retry)
+
+    def _coupon_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                for row in self.store.due_coupon_plans():
+                    if self._stop.is_set():
+                        return
+                    try:
+                        self.check_coupon(row["user"], row["mid"], scheduled=True)
+                    except CouponError:
+                        continue  # status recorded without logging upstream responses
+            except Exception:
+                log.warning("Could not process B coin coupon schedules")
+            self._stop.wait(SWEEP_EVERY)
 
     # downloads --------------------------------------------------------------
     def folder(self, bvid: str, page: int) -> Path:

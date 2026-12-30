@@ -31,6 +31,7 @@ from chatbili.auth import (
 )
 from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, parse_target
 from chatbili.info import BiliInfoError, fetch_bangumi_episode_season, fetch_video, is_part_trailer, parse_uploader
+from chatbili.web.benefits import benefits_router
 from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
 from chatbili.web.store import Store
 from chatbili.web.worker import Worker
@@ -307,6 +308,7 @@ def _build_site_app(
 
     Reader = Annotated[str, Depends(reader)]
     Writer = Annotated[str, Depends(writer)]
+    app.include_router(benefits_router(worker, tokens_dir, Reader, Writer))
 
     def video_or_404(bvid: str, page: int = 1) -> dict:
         video = store.video(bvid)
@@ -439,6 +441,7 @@ def _build_site_app(
         return {
             "accounts": [uploader_view(f, busy) for f in follows if f["mine"]],
             "bili_logged_in": _cookie_for_user(settings, user) is not None,
+            "coupon_auto": store.coupon_plan(user) is not None,
             "following": sum(not f["mine"] for f in follows),
             "cached": sum(r["status"] == "ready" for r in store.caches(user)),
             "used": store.usage(user), "quota": quota,
@@ -483,6 +486,12 @@ def _build_site_app(
             raise HTTPException(502, str(exc)) from exc
         if result.status in ("confirmed", "expired", "error"):
             qr_store.pop(qrcode_key, None)
+        if result.status == "confirmed":
+            with worker.coupon_settings_lock:
+                worker.coupon_enabling.pop(user, None)
+                plan = store.coupon_plan(user)
+                if plan and (not result.account or result.account.mid != plan["mid"]):
+                    store.set_coupon_plan(user, None)
         if result.status == "confirmed" and result.account and result.account.mid:
             store.follow(user, result.account.mid, mine=True)
             worker.refresh([result.account.mid])
@@ -491,7 +500,10 @@ def _build_site_app(
     @app.delete("/api/bili-auth")
     def bili_auth_logout(user: Writer) -> dict:
         try:
-            clear_cookies(user_cookie_path(user, tokens_dir))
+            with worker.coupon_settings_lock:
+                worker.coupon_enabling.pop(user, None)
+                store.set_coupon_plan(user, None)
+                clear_cookies(user_cookie_path(user, tokens_dir))
         except BiliAuthError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
