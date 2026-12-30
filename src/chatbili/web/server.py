@@ -489,6 +489,7 @@ def _build_site_app(
         if result.status == "confirmed":
             with worker.coupon_settings_lock:
                 worker.coupon_enabling.pop(user, None)
+                store.discard_battery(user)
                 plan = store.coupon_plan(user)
                 if plan and (not result.account or result.account.mid != plan["mid"]):
                     store.set_coupon_plan(user, None)
@@ -502,6 +503,7 @@ def _build_site_app(
         try:
             with worker.coupon_settings_lock:
                 worker.coupon_enabling.pop(user, None)
+                store.discard_battery(user)
                 store.set_coupon_plan(user, None)
                 clear_cookies(user_cookie_path(user, tokens_dir))
         except BiliAuthError as exc:

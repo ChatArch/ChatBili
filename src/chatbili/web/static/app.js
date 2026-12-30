@@ -20,14 +20,20 @@ function toast(text) {
   box.textContent = text; box.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => box.classList.remove('show'), 3500);
 }
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, { transaction = false } = {}) {
   const options = { method, credentials: 'same-origin', headers: {} };
   if (method !== 'GET') options.headers['x-csrf-token'] = csrf;
   if (body !== undefined) { options.headers['content-type'] = 'application/json'; options.body = JSON.stringify(body); }
   const response = await fetch(path, options);
-  if (response.status === 401) { location.href = '/auth/?next=/'; throw new Error('请重新登录'); }
+  if (response.status === 401) {
+    if (!transaction) location.href = '/auth/?next=/';
+    throw new Error('请重新登录');
+  }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '操作失败，请重试');
+  if (!response.ok) {
+    const fallback = transaction ? '无法核实兑换状态。' : '操作失败，请重试';
+    throw new Error(typeof data.detail === 'string' ? data.detail : fallback);
+  }
   return data;
 }
 // Runs a button's action once at a time and reports failures.
@@ -494,31 +500,125 @@ async function newsPage(id) {
 }
 
 // ---------- my space ----------
-function batterySection(data) {
+const exchanging = new Set();
+function batterySection(data, account, onBalance) {
+  const { mid } = account;
+  const owner = [account.uname, `UID ${mid}`].filter(Boolean).join(' · ');
+  const link = (text, href) => el('a', { class: 'link', href, target: '_blank', rel: 'noopener noreferrer' }, text);
+  const current = el('strong', { class: 'coupon-amount' }, '…');
+  const setBatteries = value => { current.textContent = Number.isSafeInteger(value) ? String(value) : '—'; };
+  api('/api/bili-coupon/battery/balance?mid=' + mid)
+    .then(data => { if (current.textContent === '…') setBatteries(data.battery_balance); })
+    .catch(() => { if (current.textContent === '…') setBatteries(null); });
+  const header = el('div', { class: 'row' }, el('span', { class: 'muted' }, '直播电池'), current,
+    link('B 站直播兑换 ↗', 'https://link.bilibili.com/p/center/index#/user-center/my-info/operation?seed=gold&exchange=true'));
+  const panel = el('div', { class: 'battery' }, header);
   const limit = Math.floor(Number(data.balance));
-  const input = el('input', { type: 'number', min: 1, max: limit, step: 1, required: true, inputmode: 'numeric',
-    value: Math.min(limit, 5), 'aria-label': '使用 B 币券金额' });
-  const result = el('div', { class: 'muted', 'aria-live': 'polite' });
-  const preview = el('button', { type: 'submit' }, '预估电池数量');
-  const row = el('div', { class: 'row' }, el('strong', {}, '直播电池'));
   if (!(limit >= 1)) {
-    return el('div', { class: 'battery' }, row,
-      el('span', { class: 'muted' }, data.balance == null ? '暂时无法确认券余额。' : '兑换至少需要 1 B 币券。'));
+    panel.append(el('span', { class: 'muted' }, data.balance == null ? '暂时无法确认券余额。' : '兑换至少需要 1 B 币券。'));
+    return panel;
   }
-  row.append(el('label', { class: 'row' }, '使用', input, 'B 币券'), preview);
-  input.oninput = () => result.replaceChildren();
-  return form(el('form', { class: 'battery' }, row, result), async () => {
+
+  const input = el('input', { type: 'number', min: 1, max: limit, step: 1, required: true, inputmode: 'numeric',
+    value: 1, 'aria-label': '使用 B 币券金额' });
+  const preview = el('button', { type: 'submit' }, '兑换电池');
+  const result = el('div', { class: 'battery-result', 'aria-live': 'polite' });
+  let activeQuote, timer;
+  const clear = () => {
+    activeQuote = null;
+    clearTimeout(timer);
+    result.replaceChildren();
+  };
+  input.oninput = clear;
+  const expire = () => {
+    clear();
+    result.append(el('span', { class: 'muted' }, '报价已过期，请重新预估。'));
+  };
+  const unverified = message => {
+    setBatteries(null);
+    onBalance(null);
+    result.replaceChildren(el('strong', { class: 'error' }, '兑换结果待核对'),
+      el('span', {}, message || '暂时无法确认是否到账。'),
+      el('span', {}, '请前往 B 站核对券余额和直播电池，确认前请勿再次兑换。'));
+  };
+  const exchange = async (quote, agreed, deadline) => {
+    if (quote !== activeQuote || !agreed.checked || !panel.isConnected || exchanging.has(mid)) return;
+    if (Date.now() >= deadline || input.valueAsNumber !== quote.amount) return expire();
+    // Consume the quote before sending. Even a lost response must not be replayed.
+    clear();
+    exchanging.add(mid);
+    input.disabled = preview.disabled = true;
+    result.textContent = '正在兑换并核对到账情况，请勿重复操作…';
+    try {
+      const receipt = await api('/api/bili-coupon/battery/exchange', 'POST', {
+        mid, amount: quote.amount, quote_id: quote.quote_id, agreed: true,
+      }, { transaction: true });
+      if (receipt.state !== 'verified' || receipt.batteries !== quote.batteries ||
+          receipt.battery_balance !== quote.battery_balance + quote.batteries ||
+          receipt.balance == null || !Number.isFinite(Number(receipt.balance))) return unverified(receipt.message);
+      setBatteries(receipt.battery_balance);
+      onBalance(receipt.balance);
+      result.replaceChildren(el('strong', {}, `兑换成功 · ${receipt.batteries} 电池已到账`),
+        el('span', {}, `${owner} · 已消耗 ${quote.amount} B 币券`),
+        el('span', {}, `剩余 ${receipt.balance} B 币券 · 直播电池余额 ${receipt.battery_balance}`));
+      input.max = Math.floor(Number(receipt.balance));
+      input.value = 1;
+      if (Number(input.max) >= 1) input.disabled = preview.disabled = false;
+    } catch (error) {
+      if (error.message.startsWith('本次未提交。')) {
+        result.replaceChildren(el('span', { class: 'error' }, error.message));
+        input.disabled = preview.disabled = false;
+        return;
+      }
+      unverified(error instanceof TypeError ? '网络异常，暂时无法确认是否到账。' : error.message);
+    } finally {
+      exchanging.delete(mid);
+    }
+  };
+
+  // The agreement and spending button are outside the form. Enter only asks for a quote.
+  const amounts = form(el('form', { class: 'row' }, el('label', { class: 'row' }, '使用', input, 'B 币券'), preview), async () => {
+    if (input.disabled || exchanging.has(mid)) return;
+    clear();
+    const amount = input.valueAsNumber;
+    const deadline = Date.now() + 120000;
     input.disabled = true;
     result.textContent = '正在核对券余额和 B 站报价…';
     try {
-      const quote = await api('/api/bili-coupon/battery/quote', 'POST', { mid: data.mid, amount: input.valueAsNumber });
-      result.textContent = `${quote.amount} B 币券预计可换 ${quote.batteries} 电池。仅查询报价，未扣款。`;
+      const quote = await api('/api/bili-coupon/battery/quote', 'POST', { mid, amount });
+      if (!panel.isConnected) return;
+      const balance = Number(quote.balance), batteries = quote.battery_balance;
+      if (quote.mid !== mid || quote.amount !== amount || quote.batteries !== amount * 10 || !quote.quote_id ||
+          !Number.isFinite(balance) || balance < amount || !Number.isSafeInteger(batteries) || batteries < 0) {
+        throw new Error('无法核对报价，请刷新券余额。');
+      }
+      if (Date.now() >= deadline) return expire();
+      setBatteries(batteries);
+      onBalance(quote.balance);
+      activeQuote = quote;
+      timer = setTimeout(expire, deadline - Date.now());
+      const agreed = el('input', { type: 'checkbox', autocomplete: 'off' });
+      const confirm = el('button', { type: 'button', class: 'primary', disabled: true,
+        onclick: () => exchange(quote, agreed, deadline) }, `确认消耗 ${amount} B 币券，兑换 ${quote.batteries} 电池`);
+      agreed.onchange = () => { confirm.disabled = !agreed.checked; };
+      const number = n => n.toLocaleString('zh-CN', { maximumFractionDigits: 8 });
+      result.replaceChildren(el('strong', {}, `${amount} B 币券预计可换 ${quote.batteries} 电池`),
+        el('span', {}, owner),
+        el('div', { class: 'row' }, el('span', {}, `券余额 ${number(balance)} → ${number(balance - amount)}`),
+          el('span', {}, `直播电池 ${number(batteries)} → ${number(batteries + quote.batteries)}`)),
+        el('span', { class: 'muted' }, '报价 2 分钟内有效，确认后将实际扣券。'),
+        el('label', { class: 'battery-agree' }, agreed, el('span', {}, '我已阅读并同意',
+          link('《B币兑换电池规则》', 'https://live.bilibili.com/p/html/live-app-help/index.html#/bp-protocol'))),
+        el('div', { class: 'row' }, confirm, el('button', { type: 'button', onclick: clear }, '取消')));
     } catch (error) {
-      result.textContent = error.message;
+      result.replaceChildren(el('span', { class: 'error' }, error.message));
     } finally {
       input.disabled = false;
     }
   });
+  panel.append(el('span', { class: 'muted' }, '仅限余额全为 B 币券的账号。下一步核对金额，确认后扣券。请勿同时在其他设备操作钱包。'),
+    amounts, result);
+  return panel;
 }
 function couponSection(account, autoEnabled) {
   const box = el('div', { class: 'panel coupon-panel', 'aria-live': 'polite' }, '正在查询 B 币券…');
@@ -530,12 +630,18 @@ function couponSection(account, autoEnabled) {
     timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   });
   const disable = () => action('关闭自动领取', async () => {
+    if (exchanging.has(account?.mid)) return toast('请等待电池兑换结果');
     await api('/api/bili-coupon/auto', 'DELETE');
     autoEnabled = false;
     toast('已关闭后台自动领取');
     await load();
   }, 'plain');
   const load = async (op = '') => {
+    if (exchanging.has(account?.mid)) {
+      if (box.isConnected) return toast('请等待电池兑换结果');
+      box.replaceChildren(el('div', { class: 'row' }, '正在核对电池到账情况，请勿重复兑换。', action('刷新', () => load())));
+      return;
+    }
     if (!account?.mid) {
       section.hidden = !autoEnabled;
       box.replaceChildren(el('div', { class: 'row' }, '自动领取需要有效的 B 站登录，请重新扫码。', disable()));
@@ -547,11 +653,19 @@ function couponSection(account, autoEnabled) {
         : await api('/api/bili-coupon?mid=' + account.mid);
       autoEnabled = Boolean(data.plan);
       const labels = { received: '本期已领', claimed: '领取成功', available: '本期可领', unavailable: '暂不可领' };
-      const dates = [];
-      if (Number(data.balance) > 0 && data.expires_at) dates.push('本期券到期 ' + stamp(data.expires_at));
-      if (data.next_at) dates.push('下次可领 ' + stamp(data.next_at));
+      const balanceText = el('strong', { class: 'coupon-amount' });
+      const datesText = el('div', { class: 'muted' });
+      const showBalance = balance => {
+        balanceText.textContent = balance ?? '—';
+        const dates = [];
+        if (Number(balance) > 0 && data.expires_at) dates.push('本期券到期 ' + stamp(data.expires_at));
+        if (data.next_at) dates.push('下次可领 ' + stamp(data.next_at));
+        datesText.hidden = !dates.length;
+        datesText.textContent = dates.join('　·　') + '（北京时间）';
+      };
+      showBalance(data.balance);
       const summary = el('div', { class: 'row' },
-        el('span', { class: 'muted' }, '券余额'), el('strong', { class: 'coupon-amount' }, data.balance ?? '—'),
+        el('span', { class: 'muted' }, '券余额'), balanceText,
         el('span', { class: 'pill' }, labels[data.state]),
         action('刷新', () => load(), 'plain'),
         data.state === 'available' && action('领取本期', () => load('claim'), 'primary'));
@@ -559,9 +673,7 @@ function couponSection(account, autoEnabled) {
         el('strong', {}, '后台自动领取' + (autoEnabled ? '已开启' : '未开启')),
         autoEnabled ? disable() : data.annual && action('开启并查领', () => load('auto')),
         el('span', { class: 'muted' }, data.annual ? '按 B 站领取周期检查，只领券。' : '领取需有效的年度大会员。'));
-      box.replaceChildren(summary);
-      if (dates.length) box.append(el('div', { class: 'muted' }, dates.join('　·　') + '（北京时间）'));
-      box.append(plan, batterySection(data));
+      box.replaceChildren(summary, datesText, plan, batterySection(data, account, showBalance));
       if (data.plan?.result === 'error') box.append(el('span', { class: 'error' }, '上次后台检查未成功，将稍后重试。'));
     } catch (err) {
       box.replaceChildren(el('div', { class: 'row' }, el('span', { class: 'error' }, err.message),

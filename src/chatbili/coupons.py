@@ -51,7 +51,10 @@ class _Session:
         if form is not None:
             if not self._csrf:
                 raise CouponError(LOGIN_REQUIRED)
-            data = urllib.parse.urlencode({**form, "csrf": self._csrf}).encode("ascii")
+            fields = {**form, "csrf": self._csrf}
+            if url.startswith("https://api.live.bilibili.com/"):
+                fields["csrf_token"] = self._csrf
+            data = urllib.parse.urlencode(fields).encode("ascii")
         req = urllib.request.Request(url, data=data, headers={
             "User-Agent": USER_AGENT, "Origin": origin, "Referer": origin + "/",
         })
