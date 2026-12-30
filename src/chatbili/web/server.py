@@ -33,7 +33,7 @@ from chatbili.download import BiliDownloadError, VideoTarget, download_danmaku, 
 from chatbili.info import BiliInfoError, fetch_bangumi_episode_season, fetch_video, is_part_trailer, parse_uploader
 from chatbili.web.benefits import benefits_router
 from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
-from chatbili.web.store import Store
+from chatbili.web.store import MAX_CACHE_WORKERS, Store
 from chatbili.web.worker import Worker
 
 STATIC = resources.files("chatbili.web") / "static"
@@ -150,6 +150,10 @@ class PickBatchInput(BaseModel):
 class PickStatusInput(BaseModel):
     status: Literal["pending", "picked", "dismissed"]
     sync_saved: bool = True
+
+
+class CacheConcurrencyInput(BaseModel):
+    concurrency: int = Field(strict=True, ge=1, le=MAX_CACHE_WORKERS)
 
 
 class BatchCacheInput(BaseModel):
@@ -809,7 +813,14 @@ def _build_site_app(
 
     @app.get("/api/cache")
     def cache_list(user: Reader) -> dict:
-        return {"items": [cache_view(r) for r in store.caches(user)], "used": store.usage(user), "quota": quota}
+        return {"items": [cache_view(r) for r in store.caches(user)], "used": store.usage(user), "quota": quota,
+                "concurrency": store.cache_concurrency(user, worker.cache_workers)}
+
+    @app.put("/api/cache/concurrency")
+    def cache_concurrency(body: CacheConcurrencyInput, user: Writer) -> dict:
+        store.set_cache_concurrency(user, body.concurrency)
+        worker.wake()
+        return {"concurrency": body.concurrency}
 
     @app.post("/api/cache/{bvid}/batch")
     def cache_batch_add(bvid: Bvid, body: BatchCacheInput, user: Writer) -> dict:

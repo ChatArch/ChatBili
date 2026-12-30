@@ -12,6 +12,8 @@ from pathlib import Path
 
 from chatbili.info import VideoInfo
 
+MAX_CACHE_WORKERS = 5
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
   bvid TEXT PRIMARY KEY, title TEXT NOT NULL, cover TEXT, description TEXT, duration INTEGER,
@@ -41,6 +43,9 @@ CREATE TABLE IF NOT EXISTS caches (
   height INTEGER, error TEXT, created REAL, PRIMARY KEY (bvid, page));
 CREATE TABLE IF NOT EXISTS cache_users (
   user TEXT, bvid TEXT, page INTEGER, added REAL, PRIMARY KEY (user, bvid, page));
+CREATE INDEX IF NOT EXISTS cache_claims ON cache_users(bvid, page, added DESC);
+CREATE TABLE IF NOT EXISTS cache_settings (
+  user TEXT PRIMARY KEY, concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 1 AND 5));
 CREATE TABLE IF NOT EXISTS topics (
   id INTEGER PRIMARY KEY, user TEXT NOT NULL, name TEXT NOT NULL, words TEXT NOT NULL,
   hide INTEGER DEFAULT 0);
@@ -436,20 +441,42 @@ class Store:
             "(SELECT 1 FROM cache_users u WHERE u.bvid=caches.bvid AND u.page=caches.page)",
             (bvid, page)).rowcount > 0
 
-    def next_cache(self) -> dict | None:
+    def cache_concurrency(self, user: str, default: int = 2) -> int:
+        row = self._one("SELECT concurrency FROM cache_settings WHERE user=?", user)
+        return row["concurrency"] if row else default
+
+    def set_cache_concurrency(self, user: str, value: int) -> None:
+        if type(value) is not int or not 1 <= value <= MAX_CACHE_WORKERS:
+            raise ValueError("Invalid cache concurrency")
         with self._write() as db:
-            # SQLite starts a transaction on the first write, not on SELECT. Claim
-            # before reading to keep separate DB connections from taking the same job.
+            db.execute("INSERT OR REPLACE INTO cache_settings(user, concurrency) VALUES (?,?)", (user, value))
+
+    def next_cache(self, default: int = 2) -> dict | None:
+        with self._write() as db:
+            # Count and claim in the same transaction, even across SQLite connections.
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM caches WHERE status='queued' ORDER BY created, rowid LIMIT 1").fetchone()
+            if db.execute("SELECT COUNT(*) FROM caches WHERE status='running'").fetchone()[0] >= MAX_CACHE_WORKERS:
+                return None
+            # Shared downloads count once for every interested user. Keep the latest
+            # request's session, skipping saturated accounts without blocking others.
+            row = db.execute("""
+                WITH active AS (
+                    SELECT u.user, COUNT(*) AS n FROM cache_users u JOIN caches c USING (bvid,page)
+                    WHERE c.status='running' GROUP BY u.user
+                )
+                SELECT c.*, u.user FROM caches c
+                JOIN cache_users u ON u.rowid=(
+                    SELECT rowid FROM cache_users WHERE bvid=c.bvid AND page=c.page
+                    ORDER BY added DESC, rowid DESC LIMIT 1)
+                LEFT JOIN cache_settings s ON s.user=u.user
+                LEFT JOIN active a ON a.user=u.user
+                WHERE c.status='queued' AND COALESCE(a.n,0)<COALESCE(s.concurrency,?)
+                ORDER BY c.created,c.rowid LIMIT 1
+            """, (default,)).fetchone()
             if not row:
                 return None
             db.execute("UPDATE caches SET status='running' WHERE bvid=? AND page=?", (row["bvid"], row["page"]))
-            req = db.execute(
-                "SELECT user FROM cache_users WHERE bvid=? AND page=? ORDER BY added DESC LIMIT 1",
-                (row["bvid"], row["page"]),
-            ).fetchone()
-            return {**row, "status": "running", "user": req["user"] if req else None}
+            return {**row, "status": "running"}
 
     def requeue_running(self) -> list[tuple[str, int]]:
         """Recover interrupted jobs without resurrecting discarded claims."""

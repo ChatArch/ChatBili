@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.16 - 2026-12-31
+
+### Added
+
+- Added a persistent per-account limit of one to five simultaneous episodes on the Cache page. Raising it wakes queued work. Lowering it preserves active downloads. The default remains two, with a maximum of five site-wide.
+
 ## 0.0.15 - 2026-12-31
 
 ### Fixed

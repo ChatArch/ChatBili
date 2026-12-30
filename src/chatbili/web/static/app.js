@@ -1172,6 +1172,34 @@ async function topicsPage(id) {
 // ---------- cache ----------
 async function cachePage(id) {
   const samples = new Map();
+  let saving = false, revision = 0;
+  const setLimit = value => buttons.forEach((button, i) => {
+    button.setAttribute('aria-pressed', String(i + 1 === value));
+  });
+  const buttons = [1, 2, 3, 4, 5].map(concurrency => el('button', {
+    type: 'button',
+    onclick: async event => {
+      if (saving || event.currentTarget.getAttribute('aria-pressed') === 'true') return;
+      saving = true;
+      buttons.forEach(b => { b.disabled = true; });
+      try {
+        const saved = await api('/api/cache/concurrency', 'PUT', { concurrency });
+        setLimit(saved.concurrency);
+        if (sameRoute(id)) toast(`已设为同时缓存 ${saved.concurrency} 集`);
+      } catch (error) {
+        if (sameRoute(id)) toast(error.message);
+      } finally {
+        revision++;
+        saving = false;
+        buttons.forEach(b => { b.disabled = false; });
+      }
+    },
+  }, `${concurrency} 集`));
+  const usage = el('span', { class: 'muted' });
+  const header = el('div', { class: 'head' }, el('h1', {}, '缓存'), usage);
+  const controls = el('div', { class: 'row cache-limit' }, '同时缓存',
+    el('div', { class: 'seg', role: 'group', 'aria-label': '同时缓存集数' }, buttons));
+  const items = el('div');
   const transfer = row => {
     const key = `${row.bvid}/${row.page}`;
     if (row.status !== 'running') {
@@ -1184,10 +1212,14 @@ async function cachePage(id) {
     return ` · ${((row.size - prev.size) * 1000 / (now - prev.time) / 1048576).toFixed(1)} MiB/s`;
   };
   const show = async () => {
+    const before = revision;
     const data = await api('/api/cache');
     if (!sameRoute(id)) return false;
+    if (!saving && before === revision) setLimit(data.concurrency);
+    usage.textContent = `已用 ${bytes(data.used)}，共 ${bytes(data.quota)}（含预览稿）`;
+    if (!header.isConnected) main.replaceChildren(header, controls, items);
     const names = { queued: '排队中', running: '正在缓存', ready: '已缓存', failed: '失败' };
-    main.replaceChildren(el('div', { class: 'head' }, el('h1', {}, '缓存'), el('span', { class: 'muted' }, `已用 ${bytes(data.used)}，共 ${bytes(data.quota)}（含预览稿）`)),
+    items.replaceChildren(
       data.items.length ? el('div', { class: 'list cache-list' }, data.items.map(row => el('div', { class: 'item' },
         el('a', { class: 'cover', href: watchLink(row.bvid, row.page), tabindex: '-1', 'aria-hidden': 'true' }, image(row.cover)),
         el('div', { class: 'grow' }, el('a', { class: 'title', href: watchLink(row.bvid, row.page) }, row.title), el('div', { class: 'muted' }, `${row.owner_name} · 第 ${row.page} 集 · ${names[row.status]}${row.size ? ` · ${bytes(row.size)}` : ''}${transfer(row)}`), row.error && el('div', { class: 'error' }, row.error)),
