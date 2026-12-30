@@ -797,7 +797,11 @@ def download_stream(
     for start in range(0, probed.size, CHUNK_SIZE):
         pending.put((start, min(start + CHUNK_SIZE, probed.size) - 1))
 
-    peers = [p for p in eligible_peers(session.mesh_peers, probed.url) if p not in session.unavailable_peers]
+    # Only use alternate URLs from the same stream in the authorized play response.
+    # A CDN redirect must never expand the set of hosts or expose the signed request.
+    mesh_urls = [u for u in candidate_urls if eligible_peers(session.mesh_peers, u)]
+    peers = ([p for p in eligible_peers(session.mesh_peers, mesh_urls[0])
+              if p not in session.unavailable_peers] if mesh_urls else [])
     # Each lane claims the next unassigned range. Faster exits naturally take more work.
     direct_count = min(workers, pending.qsize())
     peer_count = min(3 * len(peers), pending.qsize() // 2)
@@ -853,7 +857,8 @@ def download_stream(
             raise NativeDownloadError(f"Chunk {start}-{end} failed across all CDN candidates: {last_err}")
 
         def lane(peer: str | None) -> None:
-            conn = PeerConnection(peer, probed.url, context) if peer and context else None
+            sources = iter(mesh_urls)
+            conn = PeerConnection(peer, next(sources), context) if peer and context else None
             try:
                 while not stop_event.is_set():
                     try:
@@ -864,8 +869,16 @@ def download_stream(
                         direct(start, end)
                         continue
                     try:
-                        with conn.get_range(start, end, referer, USER_AGENT) as resp:
-                            write_range(resp, start, end, peer)
+                        while True:
+                            with conn.get_range(start, end, referer, USER_AGENT) as resp:
+                                if resp.status not in (301, 302, 303, 307, 308):
+                                    write_range(resp, start, end, peer)
+                                    break
+                            alternate = next(sources, None)
+                            if alternate is None:
+                                raise NativeDownloadError("No remaining authorized CDN mirror")
+                            conn.close()
+                            conn = PeerConnection(peer, alternate, context)
                     except (OSError, NativeDownloadError, http.client.HTTPException, ValueError):
                         # Keep good ranges and avoid a second timeout on the audio track.
                         with file_lock:

@@ -74,13 +74,15 @@ def test_tls_origin_and_headers(monkeypatch):
         "Accept-Encoding": "identity"})
 
 
-@pytest.mark.parametrize("problem", ["", "timeout", "wrong-range", "short", "refused", "broken"])
+@pytest.mark.parametrize("problem", ["", "timeout", "wrong-range", "short", "refused", "broken", "redirect"])
 def test_cooperation_fallback_and_integrity(monkeypatch, tmp_path, problem):
     monkeypatch.setattr(native, "CHUNK_SIZE", 1024)
     payload = bytes(i % 251 for i in range(40001))
     session = native.BiliSession()
     session.mesh_peers = (PEER,)
-    session.probe_stream_url = lambda *a, **kw: native.ProbedStream(URL, len(payload), True)
+    alternate = "https://mirror.bilivideo.com/backup"
+    backups = ("https://unapproved.example/media", alternate) if problem == "redirect" else ()
+    session.probe_stream_url = lambda *a, **kw: native.ProbedStream(URL, len(payload), True, backups)
     local, peer = threading.Event(), threading.Event()
     progress = []
 
@@ -93,11 +95,17 @@ def test_cooperation_fallback_and_integrity(monkeypatch, tmp_path, problem):
 
     class Helper:
         def __init__(self, name, url, ctx):
-            assert name == PEER and url == URL
+            assert name == PEER and url in (URL, alternate)
+            self.url = url
 
         def get_range(self, start, end, referer, user_agent):
             peer.set()
             assert local.wait(2)
+            if problem == "redirect" and self.url == URL:
+                redirect = io.BytesIO()
+                redirect.status = 302
+                redirect.headers = {"Location": "https://bad.example/"}
+                return redirect
             if problem == "timeout":
                 raise TimeoutError()
             if problem == "broken":
@@ -121,7 +129,7 @@ def test_cooperation_fallback_and_integrity(monkeypatch, tmp_path, problem):
     assert dest.read_bytes() == payload
     assert sum(progress) == sum(session.range_bytes.values()) == len(payload)
     assert session.range_bytes["local"] > 0
-    assert (session.range_bytes.get(PEER, 0) > 0) == (not problem)
+    assert (session.range_bytes.get(PEER, 0) > 0) == (problem in ("", "redirect"))
 
 
 def test_web_anonymous_never_loads_cli_cookies(monkeypatch, tmp_path):

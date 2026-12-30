@@ -83,7 +83,7 @@ UP 主的列表每 3 小时更新一次。B 站限制读取时会暂停，20 分
 
 网站默认同时处理 2 集。单集仍由本站解析、分片、校验与合流。缓存页分别显示每个任务的近期速度和已完成任务经 ChatMesh 接收的媒体字节数。
 
-可选 [ChatMesh 0.3.0 及以上](https://arch.gh.wzhecnu.cn/ChatMesh/config/#https-connect) 为大文件提供额外 HTTPS 出口。两端须为直连成员。在出口配置 `CHATMESH_HTTPS_PEERS` 为请求端的完整节点 ID，`CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`。在网站进程配置 `CHATBILI_MESH_PEERS` 为出口名或 ID。授权、TLS、下载地址和落盘都由网站主机管理。出口仅接收目标主机名与加密流量。仅用于当前账号有权播放的内容。出口不可用时，本机补取未完成的分片。
+可选 [ChatMesh 0.3.0 及以上](https://arch.gh.wzhecnu.cn/ChatMesh/config/#https-connect) 为大文件提供额外 HTTPS 出口。两端须为直连成员。在出口配置 `CHATMESH_HTTPS_PEERS` 为请求端的完整节点 ID，`CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`。在网站进程配置 `CHATBILI_MESH_PEERS` 为出口名或 ID。授权、TLS、下载地址和落盘都由网站主机管理。出口仅接收目标主机名与加密流量。仅用于当前账号有权播放的内容。遇到 CDN 重定向时，额外出口优先尝试同一条流的其他授权地址。出口不可用时，本机补取未完成的分片。
 
 ### 休闲候选清单 CLI
 
