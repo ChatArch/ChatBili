@@ -79,6 +79,12 @@ chatbili serve
 
 UP 主的列表每 3 小时更新一次。B 站限制读取时会暂停，20 分钟后再试。
 
+### 并行缓存
+
+网站默认同时处理 2 集。单集仍由本站解析、分片、校验与合流。缓存页分别显示每个任务的近期速度和已完成任务经 ChatMesh 接收的媒体字节数。
+
+可选 [ChatMesh 0.3.0 及以上](https://arch.gh.wzhecnu.cn/ChatMesh/config/#https-connect) 为大文件提供额外 HTTPS 出口。两端须为直连成员。在出口配置 `CHATMESH_HTTPS_PEERS` 为请求端的完整节点 ID，`CHATMESH_HTTPS_HOSTS=bilivideo.com,bilivideo.cn`。在网站进程配置 `CHATBILI_MESH_PEERS` 为出口名或 ID。授权、TLS、下载地址和落盘都由网站主机管理。出口仅接收目标主机名与加密流量。仅用于当前账号有权播放的内容。出口不可用时，本机补取未完成的分片。
+
 ### 休闲候选清单 CLI
 
 ```bash
@@ -91,6 +97,8 @@ chatbili leisure delete 20261224-lunch                        # 删除临时清�
 
 | 变量 | 用途 | 默认值 |
 | --- | --- | --- |
+| `CHATBILI_CACHE_WORKERS` | 同时缓存集数，范围 1–4 | `2` |
+| `CHATBILI_MESH_PEERS` | 额外直连出口名或 ID，逗号分隔，最多两个，每个最多 3 条额外连接 | 空 |
 | `CHATBILI_HOME` | 数据库、缓存、预览稿和账号的目录 | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用（可填逗号分隔多个 Origin） | `http://127.0.0.1:18097` |
 | `CHATBILI_EXTRA_ORIGINS` | 额外允许的内网/公网同源地址（逗号分隔，各自独立按 Host 严格校验 Origin） | 空 |

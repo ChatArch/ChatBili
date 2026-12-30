@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.14 - 2026-12-31
+
+### Added
+
+- Parallel web caching with two episodes by default, bounded DNS retries, shared queue protection and separate running and waiting counts.
+- Optional ChatMesh HTTPS paths for authorized CDN ranges with local fallback, end-to-end TLS at the downloader and per-episode byte counts.
+
+### Fixed
+
+- Website cache jobs no longer fall back to a CLI login when no website session is configured. Cache failures redact signed URLs.
+
 ## 0.0.13 - 2026-12-30
 
 ### Added

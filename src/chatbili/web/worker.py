@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import shutil
+import socket
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from uuid import uuid4
 
 from chatbili.coupons import CouponError, check_coupon
 from chatbili.download import download_video
@@ -25,10 +29,31 @@ AUTO_BACKFILL_PAGES = 4  # extra older pages per pass (up to 150 videos/pass)
 LOAD_MORE_PAGES = 5  # extra older pages per explicit user "load more" click
 EVENT_MAX_AGE = 2 * 86400  # older unsent events are not worth announcing
 PAUSE = 8  # seconds between two uploaders
+DNS_RETRY_DELAYS = (1, 2)
+
+
+def _temporary_dns(exc: Exception) -> bool:
+    # urllib and the native engine can wrap socket errors in a download error.
+    cause: BaseException | None = exc
+    for _ in range(8):
+        if cause is None:
+            break
+        reason = getattr(cause, "reason", cause)
+        if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
+            return True
+        cause = cause.__cause__
+    return "temporary failure in name resolution" in str(exc).lower()
+
+
+def _cache_error(exc: Exception) -> str:
+    detail = str(exc)
+    if re.search(r"(?i)https?[:%]|[?&]\w+=|sessdata|bili_jct|cookie", detail):
+        return "缓存失败，请稍后重试。"
+    return detail[:300]
 
 
 class Worker:
-    """One download at a time and one refresh at a time, to stay gentle with Bilibili."""
+    """Bounded episode downloads, one uploader refresh loop and one coupon loop."""
 
     def __init__(
         self,
@@ -36,35 +61,50 @@ class Worker:
         cache_dir: Path,
         event_command: str | None = None,
         cookie_resolver: Callable[[str | None], Path | None] | None = None,
+        *,
+        cache_workers: int | None = None,
+        mesh_peers: tuple[str, ...] | None = None,
     ) -> None:
         self.store, self.cache_dir, self.event_command = store, cache_dir, event_command
         self.cookie_resolver = cookie_resolver
+        if cache_workers is None:
+            try:
+                cache_workers = int(os.getenv("CHATBILI_CACHE_WORKERS", "2"))
+            except ValueError:
+                cache_workers = 2
+        self.cache_workers = max(1, min(4, cache_workers))
+        if mesh_peers is None:
+            mesh_peers = tuple(os.getenv("CHATBILI_MESH_PEERS", "").split(","))
+        self.mesh_peers = tuple(dict.fromkeys(p.strip() for p in mesh_peers if p.strip()))
         # Downloads may fall back to site cookies. Account actions must never do so.
         self.coupon_resolver: Callable[[str], Path | None] | None = None
         self.coupon_settings_lock = threading.Lock()
         self.coupon_enabling: dict[str, object] = {}
         self._checking_coupons: set[int] = set()
         self._stop = threading.Event()
-        self._download = threading.Event()
+        self._download = threading.Condition()
         self._refresh = threading.Event()
         self._pending: dict[int, tuple[int, bool]] = {}  # uploader_id -> (older_page_budget, older_only)
         self._active: set[int] = set()
         self._lock = threading.Lock()
 
     def start(self) -> None:
-        self.store.requeue_running()
-        self._download.set()
+        for bvid, page in self.store.requeue_running():
+            self.remove_files(bvid, page)
         self.refresh(self.store.due_uploaders(REFRESH_EVERY, RETRY_AFTER))
-        for target in (self._download_loop, self._refresh_loop, self._coupon_loop):
+        for index in range(self.cache_workers):
+            threading.Thread(target=self._download_loop, daemon=True, name=f"cache-{index + 1}").start()
+        for target in (self._refresh_loop, self._coupon_loop):
             threading.Thread(target=target, daemon=True, name=target.__name__).start()
 
     def stop(self) -> None:
         self._stop.set()
-        self._download.set()
+        self.wake()
         self._refresh.set()
 
     def wake(self) -> None:
-        self._download.set()
+        with self._download:
+            self._download.notify_all()
 
     # VIP coupons ----------------------------------------------------------
     def check_coupon(self, user: str, mid: int, *, scheduled: bool = False) -> dict:
@@ -131,15 +171,32 @@ class Worker:
         return self.cache_dir / bvid / f"p{page}"
 
     def remove_files(self, bvid: str, page: int) -> None:
-        shutil.rmtree(self.folder(bvid, page), ignore_errors=True)
+        # A new request can arrive after the old cache row was dropped. Detach
+        # the old folder before a worker can claim the same path again.
+        with self._download:
+            if self.store.cache_exists(bvid, page):
+                return
+            folder = self.folder(bvid, page)
+            old = folder.with_name(f".discard-{uuid4().hex}")
+            try:
+                folder.rename(old)
+            except FileNotFoundError:
+                return
+            except OSError:
+                log.warning("Could not detach cache %s p%s", bvid, page)
+                return
+        shutil.rmtree(old, ignore_errors=True)
 
     def _download_loop(self) -> None:
-        while not self._stop.is_set():
-            job = self.store.next_cache()
-            if job is None:
-                self._download.wait()
-                self._download.clear()
-                continue
+        while True:
+            with self._download:
+                while not self._stop.is_set():
+                    job = self.store.next_cache()
+                    if job:
+                        break
+                    self._download.wait()
+                else:
+                    return
             self.run_download(job["bvid"], job["page"], user=job.get("user"))
 
     def run_download(self, bvid: str, page: int, *, user: str | None = None) -> None:
@@ -151,18 +208,28 @@ class Worker:
                 last = time.monotonic()
                 self.store.cache_size(bvid, page, size)
 
-        cookies = self.cookie_resolver(user) if self.cookie_resolver else None
-        target_id, target_page = self.store.part_target(bvid, page)
         try:
-            video = download_video(
-                target_id, self.folder(bvid, page), page=target_page, danmaku=True,
-                cookies=cookies, on_progress=progress)[0]
+            target_id, target_page = self.store.part_target(bvid, page)
+            for attempt in range(len(DNS_RETRY_DELAYS) + 1):
+                cookies = self.cookie_resolver(user) if self.cookie_resolver else None
+                try:
+                    video = download_video(
+                        target_id, self.folder(bvid, page), page=target_page, danmaku=True,
+                        cookies=cookies, use_default_cookies=False, mesh_peers=self.mesh_peers,
+                        on_progress=progress)[0]
+                    break
+                except Exception as exc:
+                    if attempt == len(DNS_RETRY_DELAYS) or not _temporary_dns(exc):
+                        raise
+                    if self._stop.wait(DNS_RETRY_DELAYS[attempt]):
+                        return  # leave running for startup recovery
             unused = self.store.finish_cache(
                 bvid, page, status="ready", path=str(video.path), size=video.path.stat().st_size,
-                height=video.height, danmaku=str(video.danmaku_path) if video.danmaku_path else None)
+                mesh_bytes=video.mesh_bytes, height=video.height, danmaku=str(video.danmaku_path) if video.danmaku_path else None)
         except Exception as exc:  # one failed video must not stop the queue
-            log.warning("cache %s p%s failed: %s", bvid, page, exc)
-            unused = self.store.finish_cache(bvid, page, status="failed", error=str(exc)[:300])
+            error = _cache_error(exc)
+            log.warning("cache %s p%s failed: %s", bvid, page, error)
+            unused = self.store.finish_cache(bvid, page, status="failed", error=error)
         if unused:
             self.remove_files(bvid, page)
 

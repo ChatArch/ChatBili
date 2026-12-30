@@ -219,7 +219,9 @@ def test_worker_and_danmaku_resolve_bangumi_part_by_ep_id(tmp_path, monkeypatch)
 
     seen_dl: list[tuple[str, int]] = []
 
-    def fake_download(target, directory, *, page=None, danmaku=False, cookies=None, on_progress=None):
+    def fake_download(target, directory, *, page=None, danmaku=False, cookies=None, on_progress=None,
+                      use_default_cookies=True, mesh_peers=()):
+        assert not use_default_cookies
         seen_dl.append((target, page))
         directory.mkdir(parents=True, exist_ok=True)
         mp4 = directory / "ep6762151.mp4"

@@ -19,10 +19,10 @@ for video in download_video("BV17x411w7KC", "videos", page=1, quality=720):
 
 ```text
 chatbili.download
-├── download_video(target, output_dir=".", *, page, quality, audio_only, danmaku, cookies_from_browser, cookies, threads, engine, on_progress) -> list[DownloadedVideo]
+├── download_video(target, output_dir=".", *, page, quality, audio_only, danmaku, cookies_from_browser, cookies, use_default_cookies, mesh_peers, threads, engine, on_progress) -> list[DownloadedVideo]
 ├── download_danmaku(target, page, output_dir) -> Path | None
 ├── parse_target(raw) -> VideoTarget      # 支持 BV/av/ep/ss/md 与短链，无效输入抛 ValueError
-├── DownloadedVideo                       # video_id、title、path、height、danmaku_path
+├── DownloadedVideo                       # video_id、title、path、height、danmaku_path、mesh_bytes
 └── BiliDownloadError                     # 解析短链或下载失败
 
 chatbili.auth

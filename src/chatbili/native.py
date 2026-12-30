@@ -12,10 +12,15 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import hashlib
+import http.client
 import http.cookiejar
 import json
+import logging
 import os
+import queue
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -28,6 +33,8 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from chatbili.mesh import PeerConnection, eligible_peers
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -230,6 +237,9 @@ class BiliSession:
         timeout: float = 20.0,
     ) -> None:
         self.timeout = timeout
+        self.mesh_peers: tuple[str, ...] = ()
+        self.range_bytes: dict[str, int] = {}
+        self.unavailable_peers: set[str] = set()
         self.cookiejar: http.cookiejar.CookieJar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookiejar))
         self._lock = threading.Lock()
@@ -373,10 +383,13 @@ class BiliSession:
     def probe_stream_url(self, urls: list[str], *, referer: str) -> ProbedStream:
         """Probe candidate CDN URLs using a 1-byte Range GET (never HEAD)."""
         primary, fallback = rank_cdn_urls(urls)
+        if self.mesh_peers:
+            primary.sort(key=lambda url: not eligible_peers(self.mesh_peers, url))
         ordered = primary + fallback
         if not ordered:
             raise NativeDownloadError("No downloadable stream URLs were returned by Bilibili.")
         errors: list[str] = []
+        dns_failure = None
         for idx, url in enumerate(ordered):
             try:
                 req = urllib.request.Request(
@@ -406,8 +419,11 @@ class BiliSession:
             except urllib.error.HTTPError as exc:
                 errors.append(f"{urllib.parse.urlsplit(url).netloc}: HTTP {exc.code}")
             except OSError as exc:
-                errors.append(f"{urllib.parse.urlsplit(url).netloc}: {type(exc).__name__}")
-        raise NativeDownloadError("All Bilibili CDN candidates failed probe: " + "; ".join(errors[:5]))
+                cause = getattr(exc, "reason", exc)
+                if isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN:
+                    dns_failure = cause
+                errors.append(f"{urllib.parse.urlsplit(url).hostname}: {type(exc).__name__}")
+        raise NativeDownloadError("All Bilibili CDN candidates failed probe: " + "; ".join(errors[:5])) from dns_failure
 
 
 # ---------------------------------------------------------------------------
@@ -777,82 +793,101 @@ def download_stream(
     if not probed.supports_range or probed.size < CHUNK_SIZE or workers == 1:
         return _download_single_stream(session, candidate_urls, dest, referer=referer, on_bytes=on_bytes)
 
-    ranges: list[tuple[int, int]] = []
-    pos = 0
-    while pos < probed.size:
-        end = min(pos + CHUNK_SIZE - 1, probed.size - 1)
-        ranges.append((pos, end))
-        pos = end + 1
+    pending: queue.SimpleQueue[tuple[int, int]] = queue.SimpleQueue()
+    for start in range(0, probed.size, CHUNK_SIZE):
+        pending.put((start, min(start + CHUNK_SIZE, probed.size) - 1))
 
-    # Pre-allocate target file and write chunks at exact offsets under a file lock.
+    peers = [p for p in eligible_peers(session.mesh_peers, probed.url) if p not in session.unavailable_peers]
+    # Each lane claims the next unassigned range. Faster exits naturally take more work.
+    direct_count = min(workers, pending.qsize())
+    peer_count = min(3 * len(peers), pending.qsize() // 2)
+    context = ssl.create_default_context() if peer_count else None
     file_lock = threading.Lock()
     stop_event = threading.Event()
+    counts: dict[str, int] = {}
+    started = time.monotonic()
     with dest.open("wb") as fp:
         fp.truncate(probed.size)
 
-        def fetch_chunk(start: int, end: int) -> None:
+        def write_range(resp, start: int, end: int, route: str) -> None:
             expected = end - start + 1
-            last_err: Exception | None = None
-            for url_idx in range(len(candidate_urls)):
-                if stop_event.is_set():
-                    return
-                url = candidate_urls[url_idx]
+            cr = resp.headers.get("Content-Range", "")
+            length = resp.headers.get("Content-Length")
+            if (resp.status != 206 or cr.lower() != f"bytes {start}-{end}/{probed.size}"
+                    or (length is not None and length != str(expected))
+                    or resp.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                raise NativeDownloadError("Incorrect CDN range response")
+            # Validate a complete bounded chunk before counting or committing it.
+            data = resp.read(expected + 1)
+            if len(data) != expected:
+                raise NativeDownloadError("Incorrect CDN range length")
+            with file_lock:
+                fp.seek(start)
+                fp.write(data)
+                counts[route] = counts.get(route, 0) + expected
+            if on_bytes:
+                on_bytes(expected)
+
+        def direct(start: int, end: int) -> None:
+            last_err = "no available CDN"
+            for url in candidate_urls:
                 for attempt in range(MAX_RETRIES):
                     if stop_event.is_set():
                         return
-                    chunk_written = 0
                     try:
-                        req = urllib.request.Request(
-                            url,
-                            headers={
-                                "User-Agent": USER_AGENT,
-                                "Referer": referer,
-                                "Range": f"bytes={start}-{end}",
-                            },
-                        )
+                        req = urllib.request.Request(url, headers={
+                            "User-Agent": USER_AGENT, "Referer": referer, "Range": f"bytes={start}-{end}",
+                        })
                         with session._opener.open(req, timeout=30) as resp:
-                            status = getattr(resp, "status", 200)
-                            if status != 206:
-                                raise NativeDownloadError(f"Expected HTTP 206 for Range request, got {status}")
-                            offset = start
-                            while True:
-                                buf = resp.read(65536)
-                                if not buf:
-                                    break
-                                if chunk_written + len(buf) > expected:
-                                    buf = buf[: expected - chunk_written]
-                                with file_lock:
-                                    fp.seek(offset)
-                                    fp.write(buf)
-                                offset += len(buf)
-                                chunk_written += len(buf)
-                                if on_bytes:
-                                    on_bytes(len(buf))
-                                if chunk_written >= expected:
-                                    break
-                        if chunk_written != expected:
-                            raise OSError(f"Short chunk read: {chunk_written}/{expected} bytes")
+                            write_range(resp, start, end, "local")
                         return
                     except urllib.error.HTTPError as exc:
-                        last_err = exc
-                        if on_bytes and chunk_written:
-                            on_bytes(-chunk_written)
+                        last_err = f"HTTP {exc.code}"
                         if exc.code not in RETRYABLE_HTTP_CODES:
-                            break  # try next CDN candidate
-                        time.sleep(min(2**attempt, 16))
-                    except (OSError, NativeDownloadError) as exc:
-                        last_err = exc
-                        if on_bytes and chunk_written:
-                            on_bytes(-chunk_written)
-                        time.sleep(min(2**attempt, 16))
+                            break
+                    except (OSError, NativeDownloadError, http.client.HTTPException) as exc:
+                        last_err = type(exc).__name__
+                    if attempt + 1 < MAX_RETRIES:
+                        stop_event.wait(min(2**attempt, 16))
             stop_event.set()
             raise NativeDownloadError(f"Chunk {start}-{end} failed across all CDN candidates: {last_err}")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as pool:
-            futures = [pool.submit(fetch_chunk, s, e) for s, e in ranges]
+        def lane(peer: str | None) -> None:
+            conn = PeerConnection(peer, probed.url, context) if peer and context else None
+            try:
+                while not stop_event.is_set():
+                    try:
+                        start, end = pending.get_nowait()
+                    except queue.Empty:
+                        return
+                    if conn is None:
+                        direct(start, end)
+                        continue
+                    try:
+                        with conn.get_range(start, end, referer, USER_AGENT) as resp:
+                            write_range(resp, start, end, peer)
+                    except (OSError, NativeDownloadError, http.client.HTTPException, ValueError):
+                        # Keep good ranges and avoid a second timeout on the audio track.
+                        with file_lock:
+                            session.unavailable_peers.add(peer)
+                        direct(start, end)
+                        return
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        routes = [peers[i % len(peers)] for i in range(peer_count)] + [None] * direct_count
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(routes)) as pool:
+            futures = [pool.submit(lane, peer) for peer in routes]
             for fut in concurrent.futures.as_completed(futures):
                 fut.result()
 
+    if sum(counts.values()) != probed.size:
+        raise NativeDownloadError("Not all CDN ranges were completed")
+    for route, count in counts.items():
+        session.range_bytes[route] = session.range_bytes.get(route, 0) + count
+    if peers:
+        logging.getLogger("chatbili.cache").info("CDN range bytes %s in %.2f s", counts, time.monotonic() - started)
     actual = dest.stat().st_size
     if actual != probed.size:
         raise NativeDownloadError(f"Downloaded stream size mismatch: got {actual}, expected {probed.size}")
