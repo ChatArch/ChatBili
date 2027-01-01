@@ -27,6 +27,7 @@ Choose documentation by scenario:
 | Scenario | Document |
 | --- | --- |
 | Install the package, run the CLI, and confirm it works | `docs/cli-tree.en.md` |
+| Run and maintain the Web application | `docs/web.en.md` |
 | Check first-class capabilities and current boundaries | `docs/capability-map.en.md` |
 | Call package behavior directly from Python | `docs/interface-tree.md` |
 
@@ -57,7 +58,7 @@ BV/av ids, bangumi `ep`/`ss`/`md` ids, video/bangumi URLs (`?p=N` selects that p
 
 For higher resolutions or VIP bangumi episodes, run `chatbili auth login` (or scan the QR code under **My space -> Settings** in the website; cookies are stored per-user with `0600` permissions under `~/.chatarch/tokens/ChatBili/`), or pass `--cookies-from-browser chrome` / `--cookies cookies.txt`. ChatBili never logs or exposes cookies in APIs. Download only content you are entitled to use.
 
-## Website
+## Web application
 
 A Bilibili page for content you choose yourself, without a recommendation feed. Every page needs a ChatLogin account, and users cannot see each other's data.
 
@@ -73,6 +74,7 @@ chatbili serve
 - **VIP B-coin coupons** in My space → Settings show the coupon balance, current expiry and next claim date. Claim once or opt in to background claims. The server checks the benefit period reported by Bilibili even when the browser is closed. Signing out of Bilibili or switching accounts clears the schedule.
 - **Live batteries** in My space → Settings show your current balance. Enter a whole coupon amount (default 1), request a quote, verify your account and totals, review the [exchange rules](https://live.bilibili.com/p/html/live-app-help/index.html#/bp-protocol) and confirm manually. The quote expires in two minutes. Both wallets must show sufficient coupons and no other B-coin funds. Bilibili settles from a combined wallet, so avoid concurrent changes on another device. Check your account history before repeating any unverified transaction. Automatic claims never spend funds.
 - **My space**: official **Bilibili QR code login** (per-user `0600` cookie store to unlock VIP bangumi & high-bitrate caching and auto-bind your UID), your Bilibili uploads and drafts, chosen videos, watch history, and dismissed videos you can restore.
+- **Feedback**: signed-in users can record ideas about improving ChatBili from the Feedback page. Feedback is private per user. The trusted Todo bridge is not connected yet, so submission does not create or execute a task.
 - **Topics**: keywords that describe your interests; keywords can also hide videos.
 - **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, danmaku sync, one-click season/multi-part batch caching (auto-skipping trailers, live progress, cancel queue, and retry failed), and on-demand "View full season" on single-episode bangumi pages.
 - **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.
@@ -99,6 +101,8 @@ chatbili leisure delete 20261224-lunch                        # Delete temporary
 | --- | --- | --- |
 | `CHATBILI_CACHE_WORKERS` | Default concurrent episodes for users without a preference, 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | Comma-separated names or IDs of up to two additional direct exits with up to three connections per exit | Empty |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback server endpoint URL | Empty (disabled) |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback service key, runtime-only | Empty (disabled) |
 | `CHATBILI_HOME` | Database, cache, drafts, and accounts | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks (supports comma-separated origins) | `http://127.0.0.1:18097` |
 | `CHATBILI_EXTRA_ORIGINS` | Additional allowed origins (comma-separated, dispatched strictly by Host with per-origin ChatLogin checks) | empty |

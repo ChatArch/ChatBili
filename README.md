@@ -27,6 +27,7 @@ Bilibili integration package for ChatArch workflows
 | 场景 | 文档 |
 | --- | --- |
 | 第一次安装、运行命令行、确认包可用 | [CLI 树](docs/cli-tree.md) |
+| 运行和维护 Web 应用 | [Web 应用指南](docs/web.md) |
 | 校对当前包有哪些一等能力和边界 | [能力地图](docs/capability-map.md) |
 | 从 Python 代码调用包能力 | [接口树](docs/interface-tree.md) |
 
@@ -57,7 +58,7 @@ chatbili download BV17x411w7KC --threads 8 --engine native    # 原生多线程�
 
 需要更高清晰度或大会员番剧时，可直接运行 `chatbili auth login` 扫码登录 B 站（或到网站「我的主页 · 设置」扫码登录，会话以 `0600` 权限保存在 `~/.chatarch/tokens/ChatBili/`），也可以用 `--cookies-from-browser chrome` 或 `--cookies cookies.txt`；ChatBili 不在日志或接口中输出 cookie。请只下载你有权使用的内容。
 
-## 网站
+## Web 应用
 
 自己挑内容看的 B 站页面，没有推荐流。所有页面都要登录（ChatLogin），每个用户的数据互相不可见。
 
@@ -73,6 +74,8 @@ chatbili serve
 - **我的主页**：支持官方 **B 站扫码登录**（按用户隔离 `0600` 存储，解锁大会员番剧/高码率缓存并自动绑定本人 UID）、自己的 B 站投稿和预览稿、挑过的视频、观看记录，可恢复的“不感兴趣”。
 - **大会员 B 币券**在「我的主页 → 设置」中显示券余额、本期到期时间和下期可领时间。可单次领取或开启后台自动领取。网站按 B 站返回的周期检查，关闭网页后仍会运行。退出 B 站或切换账号时关闭计划。
 - **直播电池**在「我的主页 → 设置」查看电池余额。输入整数券额（默认 1），点「兑换电池」核对账号、消耗和到账数量。阅读并同意[兑换规则](https://live.bilibili.com/p/html/live-app-help/index.html#/bp-protocol)后，再点确认按钮才会扣款。报价 2 分钟有效，仅钱包全是券且余额足够时可用。B 站将 B 币与券合并结算，请勿同时在其他设备操作。若结果待核对，请先查看 B 站记录，避免重复支付。后台自动领取不会兑换。
+- **反馈**：登录用户可以在「反馈」页面记录对 ChatBili 的改进想法。反馈按用户隔离保存；当前 Todo 受信桥接尚未接通，提交不会创建或执行任务。
+- **反馈**：登录用户可以记录对 ChatBili 的改进想法，反馈按账号隔离保存。当前 Todo 受信桥接尚未接通，页面会明确显示未进入 Todo，不会自动执行。
 - **主题**：用关键词定义感兴趣的内容，也可以屏蔽关键词。
 - **播放**：默认用 B 站官方播放器在线看；缓存到服务器后可续播、下载、同步弹幕，番剧/多 P 支持「缓存全季/全部」（自动跳过预告、显示进度、取消排队与失败一键重试），单集番剧支持按需「查看整季」。
 - **投稿**：预览稿只有作者能看；发布仍在 B 站投稿页完成。
@@ -99,6 +102,8 @@ chatbili leisure delete 20261224-lunch                        # 删除临时清�
 | --- | --- | --- |
 | `CHATBILI_CACHE_WORKERS` | 未设置个人偏好时的默认并发集数，范围 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | 额外直连出口名或 ID，逗号分隔，最多两个，每个最多 3 条额外连接 | 空 |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback 服务端接口 URL | 空（未配置） |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback 服务端密钥，仅存在运行环境 | 空（未配置） |
 | `CHATBILI_HOME` | 数据库、缓存、预览稿和账号的目录 | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用（可填逗号分隔多个 Origin） | `http://127.0.0.1:18097` |
 | `CHATBILI_EXTRA_ORIGINS` | 额外允许的内网/公网同源地址（逗号分隔，各自独立按 Host 严格校验 Origin） | 空 |

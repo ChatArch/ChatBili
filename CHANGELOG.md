@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.0 - 2027-01-01
+
+### Added
+
+- Promoted the authenticated Web application to a first-class release surface with maintained Web API, deployment-boundary and isolated-data documentation.
+- Documented the per-account cache concurrency selector, bounded five-task site ceiling, optional ChatMesh HTTPS paths, Bilibili account benefits and the privacy boundary between the package and a deployment's LoginHub adapter.
+- Added an isolated Web release smoke suite for authentication, personal cache settings, CSRF protection, static assets, feedback submission and per-user state separation.
+- Added the first ChatBili feedback pilot page with idempotent source-preserving storage and an opt-in server-side Todo bridge client. The bridge stays disabled until its URL and runtime-only key are configured.
+
+### Release boundary
+
+- The public package release does not deploy production, migrate existing databases, include private LoginHub runner code or transfer user data and credentials. Those actions remain deployment-project operations.
+
 ## 0.0.16 - 2026-12-31
 
 ### Added

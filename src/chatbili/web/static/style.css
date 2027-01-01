@@ -92,3 +92,5 @@ button.danmu-on{background:var(--accent-soft);border-color:var(--accent);color:v
 @media(max-width:600px){.cache-list .item{display:grid;grid-template-columns:92px minmax(0,1fr);gap:8px 12px}.cache-list .item .cover{width:100%}.cache-list .item>.button{grid-column:2;grid-row:2;justify-self:start}.cache-list .item>.danger{grid-column:2;grid-row:2;justify-self:end}.cache-list .item>.grow{overflow-wrap:anywhere}}
 .cache-limit{margin-bottom:16px}.cache-limit .seg button{min-height:36px;min-width:46px}.cache-limit .seg button[aria-pressed=true]{font-weight:600}
 @media(max-width:600px){.cache-limit .seg{flex:1;min-width:212px}.cache-limit .seg button{flex:1;min-height:42px;min-width:0;padding:6px 4px}}
+
+.feedback-form{display:grid;gap:12px;margin-bottom:28px}.feedback-form textarea{resize:vertical;min-height:150px}.feedback-form .muted{flex:1}.feedback-list{display:grid;gap:12px}.feedback-item{display:grid;gap:8px}.feedback-body{white-space:pre-wrap;overflow-wrap:anywhere}
