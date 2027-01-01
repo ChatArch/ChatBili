@@ -59,6 +59,7 @@ def test_feedback_is_private_and_todo_bridge_is_explicitly_unavailable(app):
     payload = response.json()
     assert payload["feedback"]["body"] == "缓存页可以更快显示状态"
     assert payload["feedback"]["todo_status"] == "bridge_unavailable"
+    assert payload["feedback"]["source"] == "chatbili"
     assert payload["todo"]["status"] == "unavailable"
     assert "桥接" in payload["todo"]["reason"]
     assert alice.get("/api/feedback").json()["items"][0]["body"] == "缓存页可以更快显示状态"

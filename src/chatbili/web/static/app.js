@@ -491,14 +491,13 @@ async function feedbackPage(id) {
   const render = async () => {
     const data = await api('/api/feedback');
     if (!sameRoute(id)) return;
-    list.replaceChildren(...(data.items.length ? data.items.map(item =>
-      el('article', { class: 'panel feedback-item' },
-        el('div', { class: 'muted' }, new Date(item.created * 1000).toLocaleString('zh-CN')),
-        el('div', { class: 'feedback-body' }, item.body),
-        el('div', { class: 'muted' }, item.todo_status === 'bridge_unavailable'
-          ? 'Todo 状态：待接入桥接，未创建任务'
-          : `Todo 状态：${item.todo_status}`)))
-      : [el('div', { class: 'empty' }, '还没有反馈。')]));
+    const cards = data.items.length ? data.items.map(item => el('article', { class: 'panel feedback-item' },
+      el('div', { class: 'muted' }, new Date(item.created * 1000).toLocaleString('zh-CN')),
+      el('div', { class: 'feedback-body' }, item.body),
+      el('div', { class: 'muted' }, `来源：${item.source || 'ChatBili'} · ` +
+        (item.todo_status === 'bridge_unavailable' ? 'Todo 状态：待接入桥接，未创建任务' : `Todo 状态：${item.todo_status}`))))
+      : [el('div', { class: 'empty' }, '还没有反馈。')];
+    list.replaceChildren(...cards);
   };
   let requestId = null;
   const submit = async () => {

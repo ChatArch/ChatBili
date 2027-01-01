@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS cache_settings (
   user TEXT PRIMARY KEY, concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 1 AND 5));
 CREATE TABLE IF NOT EXISTS feedback (
   id TEXT PRIMARY KEY, user TEXT NOT NULL, body TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
-  created REAL NOT NULL, todo_status TEXT NOT NULL DEFAULT 'bridge_unavailable');
+  source TEXT NOT NULL DEFAULT 'chatbili', created REAL NOT NULL, todo_status TEXT NOT NULL DEFAULT 'bridge_unavailable');
 CREATE INDEX IF NOT EXISTS feedback_user_created ON feedback(user, created DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS feedback_request ON feedback(user, request_id) WHERE request_id!='';
 CREATE TABLE IF NOT EXISTS topics (
@@ -466,20 +466,20 @@ class Store:
         with self._write() as db:
             if request_id:
                 existing = db.execute(
-                    "SELECT id,body,created,todo_status FROM feedback WHERE user=? AND request_id=?",
+                    "SELECT id,body,source,created,todo_status FROM feedback WHERE user=? AND request_id=?",
                     (user, request_id),
                 ).fetchone()
                 if existing:
                     return dict(existing)
             db.execute(
-                "INSERT INTO feedback(id,user,body,request_id,created,todo_status) VALUES (?,?,?,?,?,?)",
-                (feedback_id, user, body, request_id, now, "bridge_unavailable"),
+                "INSERT INTO feedback(id,user,body,request_id,source,created,todo_status) VALUES (?,?,?,?,?,?,?)",
+                (feedback_id, user, body, request_id, "chatbili", now, "bridge_unavailable"),
             )
-        return {"id": feedback_id, "body": body, "created": now, "todo_status": "bridge_unavailable"}
+        return {"id": feedback_id, "body": body, "source": "chatbili", "created": now, "todo_status": "bridge_unavailable"}
 
     def feedback(self, user: str) -> list[dict]:
         return self._all(
-            "SELECT id,body,created,todo_status FROM feedback WHERE user=? ORDER BY created DESC",
+            "SELECT id,body,source,created,todo_status FROM feedback WHERE user=? ORDER BY created DESC",
             user,
         )
 
