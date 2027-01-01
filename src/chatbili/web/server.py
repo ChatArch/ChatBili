@@ -156,6 +156,11 @@ class CacheConcurrencyInput(BaseModel):
     concurrency: int = Field(strict=True, ge=1, le=MAX_CACHE_WORKERS)
 
 
+class FeedbackInput(BaseModel):
+    body: str = Field(min_length=1, max_length=1500)
+    request_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+
+
 class BatchCacheInput(BaseModel):
     skip_trailers: bool = True
     failed_only: bool = False
@@ -821,6 +826,26 @@ def _build_site_app(
         store.set_cache_concurrency(user, body.concurrency)
         worker.wake()
         return {"concurrency": body.concurrency}
+
+    @app.get("/api/feedback")
+    def feedback_list(user: Reader, response: Response) -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": store.feedback(user)}
+
+    @app.post("/api/feedback")
+    def feedback_add(body: FeedbackInput, user: Writer, response: Response) -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        text = body.body.strip()
+        if not text:
+            raise HTTPException(422, "反馈内容不能为空。")
+        item = store.add_feedback(user, text, request_id=body.request_id or None)
+        return {
+            "feedback": item,
+            "todo": {
+                "status": "unavailable",
+                "reason": "当前 Todo 只接受其自身登录会话、同源 Origin 和 CSRF。ChatBili 的受信桥接尚未配置。",
+            },
+        }
 
     @app.post("/api/cache/{bvid}/batch")
     def cache_batch_add(bvid: Bvid, body: BatchCacheInput, user: Writer) -> dict:

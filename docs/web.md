@@ -31,6 +31,18 @@ B 站 Cookie 由 ChatBili 的标准 token 目录管理。不要把 Cookie、Toke
 
 每个分集仍由应用完成 B 站解析、权限校验、Range 分片、媒体完整性检查和 FFmpeg 合流。`CHATBILI_MESH_PEERS` 只增加可选的 HTTPS 分片路径，TLS 和 HTTP 请求仍由 ChatBili 主机发起，出口不可用时未完成分片回到本机。
 
+## 反馈试点
+
+「反馈」页面允许登录用户记录 ChatBili 改进想法，内容按用户隔离保存。服务端要求当前 ChatLogin 用户和 CSRF，反馈正文只作为改进材料，不能成为自动执行指令。
+
+当前 ChatTodo 只接受其自身 Cookie、同站 Origin 和 CSRF，ChatBili 尚未配置受信服务端桥接。提交结果会明确返回 `todo.status=unavailable`，不会伪装成已进入 Todo，也不会触发调度。
+
+## 反馈试点
+
+导航栏的「反馈」页面让登录用户记录对 ChatBili 的改进想法。反馈按当前 Web 用户隔离保存，提交需要 CSRF，并用 `request_id` 防止网络重试重复写入。反馈文字被当作资料，不是执行命令。
+
+当前运行中的 ChatTodo 只接受 Todo 自身的登录 Cookie、同源 Origin 和 CSRF，没有受信的 ChatBili 服务端桥接接口。因此提交后页面会显示 `Todo bridge unavailable`，反馈只保存在 ChatBili，未创建 Todo，也不会进入执行队列。需要后续协调 Todo 增加受信服务端桥接，再单独验证 owner 映射和 `review/new` 状态。
+
 ## 主要 API
 
 | 方法 | 路径 | 说明 |
@@ -43,6 +55,10 @@ B 站 Cookie 由 ChatBili 的标准 token 目录管理。不要把 Cookie、Toke
 | `DELETE` | `/api/cache/{bvid}/{page}` | 删除当前用户的缓存引用 |
 | `POST` | `/api/bili-auth/qrcode` | 创建当前用户专属的 B 站登录二维码 |
 | `GET` | `/api/bili-auth/status` | 返回不含 Cookie 的账户摘要 |
+| `GET` | `/api/feedback` | 当前用户自己的反馈记录 |
+| `POST` | `/api/feedback` | 保存当前用户的改进想法；当前 Todo 桥接缺失时明确返回 `bridge_unavailable` |
+
+反馈提交使用当前 Web 用户和 CSRF，支持 64 位十六进制 `request_id` 幂等。当前 Todo 只接受 Todo 自身的会话、同源 Origin 和 CSRF，ChatBili 不会跨域伪造写入。反馈只保存在当前 ChatBili 用户的隔离表中，不会变成自动执行指令。
 
 写操作需要 ChatLogin 的 CSRF Header。所有用户内容接口都需要登录，应用不会把一个用户的缓存、进度、草稿或 B 站会话返回给另一个用户。
 

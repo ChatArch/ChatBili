@@ -82,6 +82,8 @@ chatbili.web.server
 ├── PUT /api/cache/concurrency -> 设置当前用户的 1–5 集并发上限
 ├── POST /api/cache/{bvid}/{page} -> 加入缓存队列
 ├── DELETE /api/cache/{bvid}/{page} -> 移除当前用户的缓存引用
+├── GET /api/feedback -> 当前用户的私有反馈列表
+├── POST /api/feedback -> 保存当前用户反馈并返回 Todo bridge 状态
 ├── POST /api/bili-auth/qrcode -> 生成当前用户专属的 B 站二维码
 └── GET /api/bili-auth/status -> 返回不含 Cookie 的 B 站账户摘要
 ```

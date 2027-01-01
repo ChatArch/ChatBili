@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
@@ -46,6 +47,11 @@ CREATE TABLE IF NOT EXISTS cache_users (
 CREATE INDEX IF NOT EXISTS cache_claims ON cache_users(bvid, page, added DESC);
 CREATE TABLE IF NOT EXISTS cache_settings (
   user TEXT PRIMARY KEY, concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 1 AND 5));
+CREATE TABLE IF NOT EXISTS feedback (
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, body TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL, todo_status TEXT NOT NULL DEFAULT 'bridge_unavailable');
+CREATE INDEX IF NOT EXISTS feedback_user_created ON feedback(user, created DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS feedback_request ON feedback(user, request_id) WHERE request_id!='';
 CREATE TABLE IF NOT EXISTS topics (
   id INTEGER PRIMARY KEY, user TEXT NOT NULL, name TEXT NOT NULL, words TEXT NOT NULL,
   hide INTEGER DEFAULT 0);
@@ -450,6 +456,32 @@ class Store:
             raise ValueError("Invalid cache concurrency")
         with self._write() as db:
             db.execute("INSERT OR REPLACE INTO cache_settings(user, concurrency) VALUES (?,?)", (user, value))
+
+    def add_feedback(self, user: str, body: str, feedback_id: str | None = None,
+                     request_id: str | None = None) -> dict:
+        """Store feedback locally until a trusted Todo bridge exists, idempotently."""
+        feedback_id = feedback_id or secrets.token_hex(16)
+        request_id = request_id or ""
+        now = time.time()
+        with self._write() as db:
+            if request_id:
+                existing = db.execute(
+                    "SELECT id,body,created,todo_status FROM feedback WHERE user=? AND request_id=?",
+                    (user, request_id),
+                ).fetchone()
+                if existing:
+                    return dict(existing)
+            db.execute(
+                "INSERT INTO feedback(id,user,body,request_id,created,todo_status) VALUES (?,?,?,?,?,?)",
+                (feedback_id, user, body, request_id, now, "bridge_unavailable"),
+            )
+        return {"id": feedback_id, "body": body, "created": now, "todo_status": "bridge_unavailable"}
+
+    def feedback(self, user: str) -> list[dict]:
+        return self._all(
+            "SELECT id,body,created,todo_status FROM feedback WHERE user=? ORDER BY created DESC",
+            user,
+        )
 
     def next_cache(self, default: int = 2) -> dict | None:
         with self._write() as db:

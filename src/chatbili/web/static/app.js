@@ -479,6 +479,49 @@ async function leisurePage(id) {
   await load();
 }
 
+// ---------- feedback ----------
+async function feedbackPage(id) {
+  document.title = '反馈 - ChatBili';
+  const textarea = el('textarea', { maxlength: 1500, required: true, rows: 7,
+    placeholder: '记录你对 ChatBili 的改进想法。一次写一个主题，最多 1500 字。',
+    'aria-label': '反馈内容' });
+  const status = el('div', { class: 'muted', 'aria-live': 'polite' },
+    '当前提交只会保存到 ChatBili。Todo 的受信桥接尚未接通，不会自动创建或执行任务。');
+  const list = el('div', { class: 'feedback-list' });
+  const render = async () => {
+    const data = await api('/api/feedback');
+    if (!sameRoute(id)) return;
+    list.replaceChildren(...(data.items.length ? data.items.map(item =>
+      el('article', { class: 'panel feedback-item' },
+        el('div', { class: 'muted' }, new Date(item.created * 1000).toLocaleString('zh-CN')),
+        el('div', { class: 'feedback-body' }, item.body),
+        el('div', { class: 'muted' }, item.todo_status === 'bridge_unavailable'
+          ? 'Todo 状态：待接入桥接，未创建任务'
+          : `Todo 状态：${item.todo_status}`)))
+      : [el('div', { class: 'empty' }, '还没有反馈。')]));
+  };
+  let requestId = null;
+  const submit = async () => {
+    const body = textarea.value.trim();
+    if (!body) throw new Error('请先写下反馈内容');
+    if (!requestId) requestId = (crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', ''));
+    const result = await api('/api/feedback', 'POST', { body, request_id: requestId });
+    textarea.value = '';
+    requestId = null;
+    status.textContent = result.todo && result.todo.status === 'unavailable'
+      ? '已保存到 ChatBili。Todo 桥接尚未接通，未创建任务。'
+      : '反馈已提交。';
+    await render();
+  };
+  const formNode = form(el('form', { class: 'panel feedback-form' },
+    el('h1', {}, '反馈 ChatBili'),
+    el('p', { class: 'muted' }, '把想法写下来，当前用户只能看到自己的反馈。反馈文字只是改进材料，不是自动执行指令。'),
+    textarea,
+    el('div', { class: 'row' }, el('button', { class: 'primary' }, '提交反馈'), status)), submit);
+  main.replaceChildren(formNode, el('section', {}, el('div', { class: 'head' }, el('h2', {}, '我的反馈')), list));
+  await render();
+}
+
 // ---------- news ----------
 async function countUnread() {
   const unread = (await api('/api/news')).filter(v => v.unread).length;
@@ -1307,6 +1350,7 @@ async function navigate() {
     if (name === 'v') await watchPage(id, a, b);
     else if (name === 'leisure') await leisurePage(id);
     else if (name === 'me') await spacePage(id, a);
+    else if (name === 'feedback') await feedbackPage(id);
     else if (name === 'news') await newsPage(id);
     else if (name === 'follows') await followsPage(id);
     else if (name === 'topics') await topicsPage(id);

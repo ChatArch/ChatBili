@@ -31,6 +31,18 @@ The Cache page stores the concurrent-episode setting per Web user. A user can ch
 
 The application still performs Bilibili resolution, permission checks, ranged requests, media validation and FFmpeg remuxing for each episode. `CHATBILI_MESH_PEERS` only adds optional HTTPS range paths. TLS and HTTP requests remain on the ChatBili host, and incomplete ranges fall back locally when an exit is unavailable.
 
+## Feedback pilot
+
+The Feedback page lets a signed-in user record ideas for improving ChatBili. Entries are private per user. The server requires the current ChatLogin user and CSRF. Feedback is material for review and never an automatic execution instruction.
+
+ChatTodo currently accepts its own cookie, same-site Origin and CSRF only. ChatBili has no trusted server-side bridge configured yet. Submissions return `todo.status=unavailable`, do not pretend to enter Todo, and do not trigger scheduling.
+
+## Feedback pilot
+
+The Feedback page lets a signed-in user record improvement ideas for ChatBili. Feedback is isolated by the current Web user, requires CSRF, and uses `request_id` to avoid duplicate rows after a network retry. Feedback text is treated as material, never as an execution command.
+
+The running ChatTodo center currently accepts only its own login cookie, same-origin Origin and CSRF. It has no trusted server-side ChatBili bridge. After submission the page reports `Todo bridge unavailable`, stores the feedback only in ChatBili, creates no Todo and never enters an execution queue. A future bridge must be coordinated and separately verified for owner mapping and `review/new` state.
+
 ## Main API
 
 | Method | Path | Purpose |
@@ -43,6 +55,10 @@ The application still performs Bilibili resolution, permission checks, ranged re
 | `DELETE` | `/api/cache/{bvid}/{page}` | Remove the user's cache reference |
 | `POST` | `/api/bili-auth/qrcode` | Create a QR login code for the current user |
 | `GET` | `/api/bili-auth/status` | Return an account summary without cookies |
+| `GET` | `/api/feedback` | List feedback for the current user |
+| `POST` | `/api/feedback` | Save an improvement idea and explicitly report `bridge_unavailable` when Todo is not bridged |
+
+Feedback submission uses the current Web user and CSRF and accepts a 64-hex `request_id` for idempotency. Todo currently accepts only its own session, same-origin Origin and CSRF, so ChatBili does not forge a cross-origin write. Feedback stays in the current ChatBili user's isolated table and never becomes an execution instruction.
 
 Write operations require the ChatLogin CSRF header. User content endpoints require login. The app does not return one user's cache, progress, drafts or Bilibili session to another user.
 
