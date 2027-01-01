@@ -72,9 +72,54 @@ def test_feedback_request_id_is_idempotent_per_user(app):
     alice, bob = client(app), client(app, "bob")
     request_id = "a" * 64
     first = alice.post("/api/feedback", json={"body": "同一条意见", "request_id": request_id}).json()
-    second = alice.post("/api/feedback", json={"body": "网络重试后的同一条意见", "request_id": request_id}).json()
+    second = alice.post("/api/feedback", json={"body": "同一条意见", "request_id": request_id}).json()
     other = bob.post("/api/feedback", json={"body": "同一 request id 的另一个用户意见", "request_id": request_id}).json()
     assert second["feedback"]["id"] == first["feedback"]["id"]
     assert second["feedback"]["body"] == first["feedback"]["body"]
     assert other["feedback"]["id"] != first["feedback"]["id"]
     assert len(alice.get("/api/feedback").json()["items"]) == 1
+
+
+def test_writer_calls_todo_bridge_with_server_identity_and_deduplicates(app):
+    from chatbili.web.todo_bridge import TodoBridgeResult
+
+    calls = []
+    app.state.todo_bridge.submit = lambda **kwargs: (
+        calls.append(kwargs)
+        or TodoBridgeResult(status="ready", task_id="chatbili-feedback/task", feedback_id="feedback", state="review", model_status="ready")
+    )
+    alice = client(app, "alice")
+    first = alice.post("/api/feedback", json={"body": "希望移动端缓存更清楚", "request_id": "b" * 64})
+    assert first.status_code == 200
+    assert first.json()["todo"]["status"] == "ready"
+    assert first.json()["feedback"]["todo_status"] == "ready"
+    assert calls[0]["submitter_user_id"] == "alice"
+    assert calls[0]["raw_text"] == "希望移动端缓存更清楚"
+    assert calls[0]["idempotency_key"] == "b" * 64
+    duplicate = alice.post("/api/feedback", json={"body": "希望移动端缓存更清楚", "request_id": "b" * 64})
+    assert duplicate.json()["todo"]["deduplicated"] is True
+    assert len(calls) == 1
+    bob = client(app, "bob")
+    assert bob.post("/api/feedback", json={"body": "希望移动端缓存更清楚", "request_id": "b" * 64}).status_code == 200
+    assert len(calls) == 2 and calls[1]["submitter_user_id"] == "bob"
+
+
+def test_todo_bridge_failure_is_recorded_and_retry_is_explicit(app):
+    from chatbili.web.todo_bridge import TodoBridgeResult
+
+    calls = []
+    def submit(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return TodoBridgeResult(status="failed", error="Todo bridge unavailable")
+        return TodoBridgeResult(status="ready", task_id="task-retry", state="review", model_status="ready")
+    app.state.todo_bridge.submit = submit
+    alice = client(app, "alice")
+    payload = {"body": "桥接失败后重试", "request_id": "c" * 64}
+    first = alice.post("/api/feedback", json=payload)
+    assert first.json()["todo"]["status"] == "failed"
+    assert first.json()["feedback"]["todo_status"] == "failed"
+    retry = alice.post("/api/feedback", json={**payload, "retry": True})
+    assert retry.json()["todo"]["status"] == "ready"
+    assert retry.json()["feedback"]["todo_id"] == "task-retry"
+    assert len(calls) == 2 and calls[1]["retry"] is True

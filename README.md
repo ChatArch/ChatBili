@@ -102,6 +102,8 @@ chatbili leisure delete 20261224-lunch                        # 删除临时清�
 | --- | --- | --- |
 | `CHATBILI_CACHE_WORKERS` | 未设置个人偏好时的默认并发集数，范围 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | 额外直连出口名或 ID，逗号分隔，最多两个，每个最多 3 条额外连接 | 空 |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback 服务端接口 URL | 空（未配置） |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback 服务端密钥，仅存在运行环境 | 空（未配置） |
 | `CHATBILI_HOME` | 数据库、缓存、预览稿和账号的目录 | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | 浏览器访问网站的地址，登录校验要用（可填逗号分隔多个 Origin） | `http://127.0.0.1:18097` |
 | `CHATBILI_EXTRA_ORIGINS` | 额外允许的内网/公网同源地址（逗号分隔，各自独立按 Host 严格校验 Origin） | 空 |

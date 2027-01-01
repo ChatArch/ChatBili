@@ -22,6 +22,8 @@ chatbili serve --host 127.0.0.1 --port 18097
 | `CHATBILI_USER_QUOTA_GB` | 每用户缓存和草稿配额 | `50` |
 | `CHATBILI_CACHE_WORKERS` | 未设置个人偏好时的默认并发集数，范围 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | 允许使用的 ChatMesh 直连出口名或 ID | 空 |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback 服务端接口 URL | 空（未配置时保留本地失败回执） |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback 服务端密钥，仅存在运行环境 | 空（未配置时停用桥接） |
 
 B 站 Cookie 由 ChatBili 的标准 token 目录管理。不要把 Cookie、Token、密码或支付信息写入 SQLite、源码仓库、日志、URL 或前端响应。
 
@@ -41,7 +43,7 @@ B 站 Cookie 由 ChatBili 的标准 token 目录管理。不要把 Cookie、Toke
 
 导航栏的「反馈」页面让登录用户记录对 ChatBili 的改进想法。反馈按当前 Web 用户隔离保存，提交需要 CSRF，并用 `request_id` 防止网络重试重复写入。反馈文字被当作资料，不是执行命令。
 
-当前运行中的 ChatTodo 只接受 Todo 自身的登录 Cookie、同源 Origin 和 CSRF，没有受信的 ChatBili 服务端桥接接口。因此提交后页面会显示 `Todo bridge unavailable`，反馈只保存在 ChatBili，未创建 Todo，也不会进入执行队列。需要后续协调 Todo 增加受信服务端桥接，再单独验证 owner 映射和 `review/new` 状态。
+当前运行中的 ChatTodo 只接受 Todo 自身的登录 Cookie、同源 Origin 和 CSRF。ChatBili 已准备服务端桥接客户端，但默认环境没有配置桥接 URL 和密钥，因此提交后页面会显示 `Todo bridge unavailable`，反馈只保存在 ChatBili，未创建 Todo，也不会进入执行队列。启用桥接前必须验证 owner 映射和 `review/new` 状态。
 
 ## 主要 API
 

@@ -34,6 +34,7 @@ from chatbili.info import BiliInfoError, fetch_bangumi_episode_season, fetch_vid
 from chatbili.web.benefits import benefits_router
 from chatbili.web.leisure import BatchEntry, export_list, import_batch, parse_batch_entries
 from chatbili.web.store import MAX_CACHE_WORKERS, Store
+from chatbili.web.todo_bridge import TodoFeedbackBridge
 from chatbili.web.worker import Worker
 
 STATIC = resources.files("chatbili.web") / "static"
@@ -68,6 +69,8 @@ class Settings:
     event_command: str | None = None
     tokens_dir: Path | None = None
     cookies_file: Path | None = None
+    todo_bridge_url: str = ""
+    todo_bridge_key: str = ""
 
     def all_origins(self) -> tuple[str, ...]:
         parts = [p.strip().rstrip("/") for p in re.split(r"[,;\s]+", self.origin) if p.strip()]
@@ -90,6 +93,8 @@ class Settings:
             event_command=env.get("CHATBILI_CHATEVENT_COMMAND") or None,
             tokens_dir=default_tokens_dir(),
             cookies_file=Path(raw_cookies).expanduser() if raw_cookies else None,
+            todo_bridge_url=(env.get("CHATBILI_TODO_BRIDGE_URL") or "").strip(),
+            todo_bridge_key=(env.get("CHATBILI_TODO_BRIDGE_KEY") or "").strip(),
         )
 
 
@@ -159,6 +164,7 @@ class CacheConcurrencyInput(BaseModel):
 class FeedbackInput(BaseModel):
     body: str = Field(min_length=1, max_length=1500)
     request_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+    retry: bool = False
 
 
 class BatchCacheInput(BaseModel):
@@ -292,6 +298,7 @@ def _build_site_app(
     tokens_dir = settings.tokens_dir or (settings.home / "tokens")
     qr_store = qr_sessions if qr_sessions is not None else {}
     quota = int(settings.quota_gb * 1024**3)
+    todo_bridge = TodoFeedbackBridge(settings.todo_bridge_url, settings.todo_bridge_key)
 
     def theme_file(name: str) -> Path | None:
         return _theme_file_in(theme_dir, name)
@@ -306,7 +313,7 @@ def _build_site_app(
 
     app = FastAPI(title="ChatBili", version=__version__, docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
-    app.state.store, app.state.worker = store, worker
+    app.state.store, app.state.worker, app.state.todo_bridge = store, worker, todo_bridge
     app.include_router(auth.router)
 
     async def reader(request: Request) -> str:
@@ -838,14 +845,29 @@ def _build_site_app(
         text = body.body.strip()
         if not text:
             raise HTTPException(422, "反馈内容不能为空。")
-        item = store.add_feedback(user, text, request_id=body.request_id or None)
-        return {
-            "feedback": item,
-            "todo": {
-                "status": "unavailable",
-                "reason": "当前 Todo 只接受其自身登录会话、同源 Origin 和 CSRF。ChatBili 的受信桥接尚未配置。",
-            },
-        }
+        request_id = body.request_id or secrets.token_hex(32)
+        existing = store.feedback_by_request(user, request_id)
+        if existing:
+            if existing["body"] != text:
+                raise HTTPException(409, "同一 request_id 已提交了不同内容。")
+            if existing["todo_status"] in {"ready", "processing", "submitting"} or not body.retry:
+                return {"feedback": existing, "todo": {"status": existing["todo_status"], "deduplicated": True}}
+            item = existing
+        else:
+            item = store.add_feedback(user, text, request_id=request_id, todo_status="submitting")
+        bridge = todo_bridge.submit(
+            submitter_user_id=user,
+            submitter_auth_revision="",
+            idempotency_key=request_id,
+            source_route="#/feedback",
+            source_ref="",
+            raw_text=text,
+            retry=body.retry,
+        )
+        stored_status = "bridge_unavailable" if bridge.status == "unavailable" else bridge.status
+        item = store.update_feedback_todo(
+            user, item["id"], status=stored_status, todo_id=bridge.task_id, error=bridge.error)
+        return {"feedback": item, "todo": bridge.to_dict()}
 
     @app.post("/api/cache/{bvid}/batch")
     def cache_batch_add(bvid: Bvid, body: BatchCacheInput, user: Writer) -> dict:

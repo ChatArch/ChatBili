@@ -495,7 +495,12 @@ async function feedbackPage(id) {
       el('div', { class: 'muted' }, new Date(item.created * 1000).toLocaleString('zh-CN')),
       el('div', { class: 'feedback-body' }, item.body),
       el('div', { class: 'muted' }, `来源：${item.source || 'ChatBili'} · ` +
-        (item.todo_status === 'bridge_unavailable' ? 'Todo 状态：待接入桥接，未创建任务' : `Todo 状态：${item.todo_status}`))))
+        (item.todo_status === 'bridge_unavailable' ? 'Todo 状态：待接入桥接，未创建任务' : `Todo 状态：${item.todo_status}`)),
+      item.todo_error && el('div', { class: 'error' }, `Todo 回执：${item.todo_error}`),
+      ['bridge_unavailable', 'failed'].includes(item.todo_status) && action('重试 Todo', async () => {
+        await api('/api/feedback', 'POST', { body: item.body, request_id: item.request_id, retry: true });
+        await render();
+      }, 'plain')))
       : [el('div', { class: 'empty' }, '还没有反馈。')];
     list.replaceChildren(...cards);
   };
@@ -509,7 +514,11 @@ async function feedbackPage(id) {
     requestId = null;
     status.textContent = result.todo && result.todo.status === 'unavailable'
       ? '已保存到 ChatBili。Todo 桥接尚未接通，未创建任务。'
-      : '反馈已提交。';
+      : result.todo && result.todo.status === 'ready'
+        ? '已提交到 Todo，当前状态为 review。'
+        : result.todo && result.todo.status === 'processing'
+          ? 'Todo 正在处理，页面会保留提交状态。'
+          : '反馈提交失败，已保留失败回执。';
     await render();
   };
   const formNode = form(el('form', { class: 'panel feedback-form' },

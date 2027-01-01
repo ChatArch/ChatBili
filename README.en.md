@@ -101,6 +101,8 @@ chatbili leisure delete 20261224-lunch                        # Delete temporary
 | --- | --- | --- |
 | `CHATBILI_CACHE_WORKERS` | Default concurrent episodes for users without a preference, 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | Comma-separated names or IDs of up to two additional direct exits with up to three connections per exit | Empty |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback server endpoint URL | Empty (disabled) |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback service key, runtime-only | Empty (disabled) |
 | `CHATBILI_HOME` | Database, cache, drafts, and accounts | `~/.chatarch/chatbili` |
 | `CHATBILI_PUBLIC_ORIGIN` | Address used in the browser; needed for login checks (supports comma-separated origins) | `http://127.0.0.1:18097` |
 | `CHATBILI_EXTRA_ORIGINS` | Additional allowed origins (comma-separated, dispatched strictly by Host with per-origin ChatLogin checks) | empty |

@@ -49,9 +49,9 @@ CREATE TABLE IF NOT EXISTS cache_settings (
   user TEXT PRIMARY KEY, concurrency INTEGER NOT NULL CHECK(concurrency BETWEEN 1 AND 5));
 CREATE TABLE IF NOT EXISTS feedback (
   id TEXT PRIMARY KEY, user TEXT NOT NULL, body TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT 'chatbili', created REAL NOT NULL, todo_status TEXT NOT NULL DEFAULT 'bridge_unavailable');
+  source TEXT NOT NULL DEFAULT 'chatbili', created REAL NOT NULL, todo_status TEXT NOT NULL DEFAULT 'bridge_unavailable',
+  todo_id TEXT NOT NULL DEFAULT '', todo_error TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS feedback_user_created ON feedback(user, created DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS feedback_request ON feedback(user, request_id) WHERE request_id!='';
 CREATE TABLE IF NOT EXISTS topics (
   id INTEGER PRIMARY KEY, user TEXT NOT NULL, name TEXT NOT NULL, words TEXT NOT NULL,
   hide INTEGER DEFAULT 0);
@@ -91,6 +91,10 @@ class Store:
     def _migrate(self) -> None:
         migrations = (
             ("caches", "mesh_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("feedback", "request_id", "TEXT NOT NULL DEFAULT ''"),
+            ("feedback", "source", "TEXT NOT NULL DEFAULT 'chatbili'"),
+            ("feedback", "todo_id", "TEXT NOT NULL DEFAULT ''"),
+            ("feedback", "todo_error", "TEXT NOT NULL DEFAULT ''"),
             ("videos", "hydrated", "INTEGER DEFAULT 1"),
             ("uploaders", "total", "INTEGER"),
             ("uploaders", "next_page", "INTEGER DEFAULT 2"),
@@ -101,6 +105,7 @@ class Store:
                 cols = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
                 if column not in cols:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS feedback_request ON feedback(user, request_id) WHERE request_id!=''")
 
     def close(self) -> None:
         with self._lock:
@@ -457,31 +462,48 @@ class Store:
         with self._write() as db:
             db.execute("INSERT OR REPLACE INTO cache_settings(user, concurrency) VALUES (?,?)", (user, value))
 
+    def feedback_by_request(self, user: str, request_id: str) -> dict | None:
+        return self._one(
+            "SELECT id,user,body,request_id,source,created,todo_status,todo_id,todo_error "
+            "FROM feedback WHERE user=? AND request_id=?", user, request_id)
+
     def add_feedback(self, user: str, body: str, feedback_id: str | None = None,
-                     request_id: str | None = None) -> dict:
-        """Store feedback locally until a trusted Todo bridge exists, idempotently."""
+                     request_id: str | None = None, *, todo_status: str = "submitting") -> dict:
+        """Store feedback locally and return the idempotent row."""
         feedback_id = feedback_id or secrets.token_hex(16)
         request_id = request_id or ""
         now = time.time()
         with self._write() as db:
             if request_id:
                 existing = db.execute(
-                    "SELECT id,body,source,created,todo_status FROM feedback WHERE user=? AND request_id=?",
-                    (user, request_id),
-                ).fetchone()
+                    "SELECT id,body,request_id,source,created,todo_status,todo_id,todo_error "
+                    "FROM feedback WHERE user=? AND request_id=?", (user, request_id)).fetchone()
                 if existing:
                     return dict(existing)
             db.execute(
-                "INSERT INTO feedback(id,user,body,request_id,source,created,todo_status) VALUES (?,?,?,?,?,?,?)",
-                (feedback_id, user, body, request_id, "chatbili", now, "bridge_unavailable"),
+                "INSERT INTO feedback(id,user,body,request_id,source,created,todo_status,todo_id,todo_error) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (feedback_id, user, body, request_id, "chatbili", now, todo_status, "", ""),
             )
-        return {"id": feedback_id, "body": body, "source": "chatbili", "created": now, "todo_status": "bridge_unavailable"}
+        return {"id": feedback_id, "body": body, "request_id": request_id, "source": "chatbili",
+                "created": now, "todo_status": todo_status, "todo_id": "", "todo_error": ""}
+
+    def update_feedback_todo(self, user: str, feedback_id: str, *, status: str,
+                             todo_id: str = "", error: str = "") -> dict:
+        with self._write() as db:
+            db.execute("UPDATE feedback SET todo_status=?,todo_id=?,todo_error=? WHERE id=? AND user=?",
+                       (status, todo_id, error[:240], feedback_id, user))
+            row = db.execute(
+                "SELECT id,body,request_id,source,created,todo_status,todo_id,todo_error "
+                "FROM feedback WHERE id=? AND user=?", (feedback_id, user)).fetchone()
+        if row is None:
+            raise LookupError("Feedback not found")
+        return dict(row)
 
     def feedback(self, user: str) -> list[dict]:
         return self._all(
-            "SELECT id,body,source,created,todo_status FROM feedback WHERE user=? ORDER BY created DESC",
-            user,
-        )
+            "SELECT id,body,request_id,source,created,todo_status,todo_id,todo_error "
+            "FROM feedback WHERE user=? ORDER BY created DESC", user)
 
     def next_cache(self, default: int = 2) -> dict | None:
         with self._write() as db:

@@ -22,6 +22,8 @@ Production operators manage the reverse proxy, TLS, login entry and process life
 | `CHATBILI_USER_QUOTA_GB` | Per-user cache and draft quota | `50` |
 | `CHATBILI_CACHE_WORKERS` | Default concurrent episodes for users without a preference, 1–5 | `2` |
 | `CHATBILI_MESH_PEERS` | Allowed direct ChatMesh exits | Empty |
+| `CHATBILI_TODO_BRIDGE_URL` | Todo website-feedback server endpoint URL | Empty (local failure receipt only) |
+| `CHATBILI_TODO_BRIDGE_KEY` | Todo website-feedback service key, runtime-only | Empty (bridge disabled) |
 
 Bilibili cookies are managed by ChatBili's standard token directory. Do not write cookies, tokens, passwords or payment data to SQLite, source repositories, logs, URLs or browser responses.
 
@@ -35,13 +37,13 @@ The application still performs Bilibili resolution, permission checks, ranged re
 
 The Feedback page lets a signed-in user record ideas for improving ChatBili. Entries are private per user. The server requires the current ChatLogin user and CSRF. Feedback is material for review and never an automatic execution instruction.
 
-ChatTodo currently accepts its own cookie, same-site Origin and CSRF only. ChatBili has no trusted server-side bridge configured yet. Submissions return `todo.status=unavailable`, do not pretend to enter Todo, and do not trigger scheduling.
+ChatTodo currently accepts its own cookie, same-site Origin and CSRF only. ChatBili has a server-side bridge client, but the default environment has no bridge URL or key. Submissions return `todo.status=unavailable`, do not pretend to enter Todo, and do not trigger scheduling until the bridge is explicitly enabled.
 
 ## Feedback pilot
 
 The Feedback page lets a signed-in user record improvement ideas for ChatBili. Feedback is isolated by the current Web user, requires CSRF, and uses `request_id` to avoid duplicate rows after a network retry. Feedback text is treated as material, never as an execution command.
 
-The running ChatTodo center currently accepts only its own login cookie, same-origin Origin and CSRF. It has no trusted server-side ChatBili bridge. After submission the page reports `Todo bridge unavailable`, stores the feedback only in ChatBili, creates no Todo and never enters an execution queue. A future bridge must be coordinated and separately verified for owner mapping and `review/new` state.
+The running ChatTodo center currently accepts only its own login cookie, same-origin Origin and CSRF. The trusted server-side ChatBili bridge is disabled in the default configuration. After submission the page reports `Todo bridge unavailable`, stores the feedback only in ChatBili, creates no Todo and never enters an execution queue. A future bridge must be coordinated and separately verified for owner mapping and `review/new` state.
 
 ## Main API
 
