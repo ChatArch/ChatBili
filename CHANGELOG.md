@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - Unreleased
+## 0.1.0 - 2027-01-01
 
 ### Added
 
@@ -11,7 +11,7 @@
 
 ### Release boundary
 
-- This release candidate does not deploy production, migrate existing databases, include private LoginHub runner code or transfer user data and credentials.
+- The public package release does not deploy production, migrate existing databases, include private LoginHub runner code or transfer user data and credentials. Those actions remain deployment-project operations.
 
 ## 0.0.16 - 2026-12-31
 
