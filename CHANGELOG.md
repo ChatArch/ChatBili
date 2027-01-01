@@ -8,7 +8,6 @@
 - Documented the per-account cache concurrency selector, bounded five-task site ceiling, optional ChatMesh HTTPS paths, Bilibili account benefits and the privacy boundary between the package and a deployment's LoginHub adapter.
 - Added an isolated Web release smoke suite for authentication, personal cache settings, CSRF protection, static assets, feedback submission and per-user state separation.
 - Added the first ChatBili feedback pilot page with idempotent local storage and an explicit `Todo bridge unavailable` status.
-- Added a per-user Web feedback page and API. Feedback is stored privately in ChatBili while the trusted Todo bridge is unavailable, and it is never treated as an automatic execution instruction.
 
 ### Release boundary
 
