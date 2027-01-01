@@ -70,3 +70,20 @@ chatbili.web.leisure
 - 每个实质 CLI 命令都要能映射到 importable API。
 - 文档里的函数签名应和代码一致。
 - 对外输出默认不要泄漏 token、cookie、内部 URL 或人员信息。
+
+## Web 应用接口
+
+```text
+chatbili.web.server
+├── create_app(settings=None, *, auth=None, start_worker=True) -> FastAPI
+├── GET /health -> {ok, version}
+├── GET /api/me -> 当前登录用户的私有主页、投稿、缓存和使用量
+├── GET /api/cache -> 当前用户的缓存列表、配额和 concurrency
+├── PUT /api/cache/concurrency -> 设置当前用户的 1–5 集并发上限
+├── POST /api/cache/{bvid}/{page} -> 加入缓存队列
+├── DELETE /api/cache/{bvid}/{page} -> 移除当前用户的缓存引用
+├── POST /api/bili-auth/qrcode -> 生成当前用户专属的 B 站二维码
+└── GET /api/bili-auth/status -> 返回不含 Cookie 的 B 站账户摘要
+```
+
+Web 路由由 ChatLogin 提供登录和 CSRF 保护。每个用户的缓存引用、观看记录、主题、草稿和 B 站会话彼此隔离。部署环境可以在应用外包一层 LoginHub 或其他 ASGI 适配器，适配器属于部署代码，不随 ChatBili wheel 发布。

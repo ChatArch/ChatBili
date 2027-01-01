@@ -1,0 +1,60 @@
+# Web application guide
+
+ChatBili's Web application is a first-class package capability. It provides login protection, personal content selection, playback, server-side caching, danmaku, draft previews and Bilibili account benefits.
+
+## Start
+
+```bash
+pip install "ChatBili[web]"
+chatbili serve --host 127.0.0.1 --port 18097
+```
+
+Production operators manage the reverse proxy, TLS, login entry and process lifecycle. ChatBili does not create or publish a ChatGPT Sites-hosted version. A deployment may wrap the app with LoginHub or another ASGI adapter for shared login and multiple origins. That adapter belongs to the deployment project and is outside the ChatBili wheel.
+
+## Web configuration
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `CHATBILI_HOME` | SQLite, cache, drafts and theme directory | `~/.chatarch/chatbili` |
+| `CHATBILI_PUBLIC_ORIGIN` | Primary Origin | `http://127.0.0.1:18097` |
+| `CHATBILI_EXTRA_ORIGINS` | Additional strict same-origin entries | Empty |
+| `CHATBILI_LOGIN_INSTANCE` | ChatLogin instance | `ChatBili` |
+| `CHATBILI_USER_QUOTA_GB` | Per-user cache and draft quota | `50` |
+| `CHATBILI_CACHE_WORKERS` | Default concurrent episodes for users without a preference, 1–5 | `2` |
+| `CHATBILI_MESH_PEERS` | Allowed direct ChatMesh exits | Empty |
+
+Bilibili cookies are managed by ChatBili's standard token directory. Do not write cookies, tokens, passwords or payment data to SQLite, source repositories, logs, URLs or browser responses.
+
+## Cache concurrency
+
+The Cache page stores the concurrent-episode setting per Web user. A user can choose 1–5 episodes, with 2 as the default. Raising the setting wakes queued work. Lowering it lets active transfers finish. The site-wide ceiling is five running jobs. Shared cache references prevent downloading the same episode twice for two users.
+
+The application still performs Bilibili resolution, permission checks, ranged requests, media validation and FFmpeg remuxing for each episode. `CHATBILI_MESH_PEERS` only adds optional HTTPS range paths. TLS and HTTP requests remain on the ChatBili host, and incomplete ranges fall back locally when an exit is unavailable.
+
+## Main API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Version and health summary without user data |
+| `GET` | `/api/me` | Private summary for the signed-in user |
+| `GET` | `/api/cache` | The user's cache list, quota and concurrency |
+| `PUT` | `/api/cache/concurrency` | Set the user's limit with `{ "concurrency": 1..5 }` |
+| `POST` | `/api/cache/{bvid}/{page}` | Add a cache reference and wake the queue |
+| `DELETE` | `/api/cache/{bvid}/{page}` | Remove the user's cache reference |
+| `POST` | `/api/bili-auth/qrcode` | Create a QR login code for the current user |
+| `GET` | `/api/bili-auth/status` | Return an account summary without cookies |
+
+Write operations require the ChatLogin CSRF header. User content endpoints require login. The app does not return one user's cache, progress, drafts or Bilibili session to another user.
+
+## Pre-release verification
+
+Run tests in an isolated temporary directory so production SQLite, caches, cookies and ChatMesh state are untouched.
+
+```bash
+python -m pytest -q
+chatbili --version
+chatbili --tree
+mkdocs build --strict
+```
+
+Before a Web release, also check `/health`, anonymous API requests returning 401, writes without CSRF returning 403, and separate cache preferences for two synthetic users. Production deployment, database migration and private login adapters are separate deployment checks.

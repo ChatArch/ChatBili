@@ -70,6 +70,8 @@ chatbili serve
 - **Playback**: Bilibili's official player online; videos cached on the server support resuming, downloading, and danmaku sync.
 - **Drafts**: previews visible to their author only. Publishing still happens on Bilibili's upload page.
 
+The Cache page supports a per-account concurrency choice from 1 to 5 episodes (default 2), with sampled rates and ChatMesh transfer totals. See the [Web application guide](web.en.md).
+
 Uploader lists refresh every 3 hours. When Bilibili limits access, refreshing pauses and is retried after 20 minutes.
 
 | Variable | Purpose | Default |

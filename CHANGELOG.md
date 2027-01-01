@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0 - Unreleased
+
+### Added
+
+- Promoted the authenticated Web application to a first-class release surface with maintained Web API, deployment-boundary and isolated-data documentation.
+- Documented the per-account cache concurrency selector, bounded five-task site ceiling, optional ChatMesh HTTPS paths, Bilibili account benefits and the privacy boundary between the package and a deployment's LoginHub adapter.
+- Added an isolated Web release smoke suite for authentication, personal cache settings, CSRF protection, static assets and per-user state separation.
+
+### Release boundary
+
+- This release candidate does not deploy production, migrate existing databases, include private LoginHub runner code or transfer user data and credentials.
+
 ## 0.0.16 - 2026-12-31
 
 ### Added

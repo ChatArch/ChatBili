@@ -36,3 +36,7 @@
 - 不生成计划类占位页。
 - 不把未实现能力写成用户可执行教程。
 - 不在 README、docs、issue、PR 评论或 CI log 中输出 secret、token、cookie 或 Authorization header。
+
+## Web 发布边界
+
+Web 是 ChatBili 的一等应用能力。发布包包含 Web 后端、静态前端和缓存服务层。生产环境可以额外使用 LoginHub 适配器来接入统一登录或多域入口，但该适配器属于部署项目，不合入 ChatBili 仓库，也不随 wheel 发布。

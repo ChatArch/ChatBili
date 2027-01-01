@@ -36,3 +36,7 @@ Use this page to check which first-class capabilities `ChatBili` currently owns,
 - No plan placeholder page is generated.
 - No unimplemented capability should be written as a user operation tutorial.
 - No secret, token, cookie, or Authorization header should appear in README, docs, issues, PR comments, or CI logs.
+
+## Web release boundary
+
+The Web application is a first-class ChatBili capability. The package contains its backend, static frontend and cache service layer. A production deployment may add a LoginHub adapter for shared login or multiple origins, but that adapter belongs to the deployment project and is not shipped in the ChatBili wheel.

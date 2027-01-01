@@ -27,6 +27,7 @@ Choose documentation by scenario:
 | Scenario | Document |
 | --- | --- |
 | Install the package, run the CLI, and confirm it works | `docs/cli-tree.en.md` |
+| Run and maintain the Web application | `docs/web.en.md` |
 | Check first-class capabilities and current boundaries | `docs/capability-map.en.md` |
 | Call package behavior directly from Python | `docs/interface-tree.md` |
 
@@ -57,7 +58,7 @@ BV/av ids, bangumi `ep`/`ss`/`md` ids, video/bangumi URLs (`?p=N` selects that p
 
 For higher resolutions or VIP bangumi episodes, run `chatbili auth login` (or scan the QR code under **My space -> Settings** in the website; cookies are stored per-user with `0600` permissions under `~/.chatarch/tokens/ChatBili/`), or pass `--cookies-from-browser chrome` / `--cookies cookies.txt`. ChatBili never logs or exposes cookies in APIs. Download only content you are entitled to use.
 
-## Website
+## Web application
 
 A Bilibili page for content you choose yourself, without a recommendation feed. Every page needs a ChatLogin account, and users cannot see each other's data.
 

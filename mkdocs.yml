@@ -61,5 +61,6 @@ nav:
   - 首页: index.md
   - 命令与接口:
       - CLI 树: cli-tree.md
+      - Web 应用: web.md
       - 能力地图: capability-map.md
       - Python 接口树: interface-tree.md

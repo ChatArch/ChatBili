@@ -27,6 +27,7 @@ Bilibili integration package for ChatArch workflows
 | 场景 | 文档 |
 | --- | --- |
 | 第一次安装、运行命令行、确认包可用 | [CLI 树](docs/cli-tree.md) |
+| 运行和维护 Web 应用 | [Web 应用指南](docs/web.md) |
 | 校对当前包有哪些一等能力和边界 | [能力地图](docs/capability-map.md) |
 | 从 Python 代码调用包能力 | [接口树](docs/interface-tree.md) |
 
@@ -57,7 +58,7 @@ chatbili download BV17x411w7KC --threads 8 --engine native    # 原生多线程�
 
 需要更高清晰度或大会员番剧时，可直接运行 `chatbili auth login` 扫码登录 B 站（或到网站「我的主页 · 设置」扫码登录，会话以 `0600` 权限保存在 `~/.chatarch/tokens/ChatBili/`），也可以用 `--cookies-from-browser chrome` 或 `--cookies cookies.txt`；ChatBili 不在日志或接口中输出 cookie。请只下载你有权使用的内容。
 
-## 网站
+## Web 应用
 
 自己挑内容看的 B 站页面，没有推荐流。所有页面都要登录（ChatLogin），每个用户的数据互相不可见。
 
